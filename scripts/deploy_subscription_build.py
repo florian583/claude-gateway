@@ -12,8 +12,34 @@ import time
 from urllib.parse import urlsplit
 
 
+SIGNING_IDENTITY = 'com.florianvidal.claude-proxy'
+
+
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def sign(path):
+    subprocess.run(['codesign', '--force', '--sign', '-', '--identifier', SIGNING_IDENTITY, str(path)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(['codesign', '--verify', '--strict', str(path)], check=True)
+
+
+def warm_exec(target):
+    # A freshly replaced launchd binary is intermittently killed at first spawn with
+    # SIGKILL/CODESIGNING "Launch Constraint Violation" on macOS 26. Executing it here
+    # forces kernel validation while the running instance is still untouched, and a
+    # failure stays a deploy-time error instead of a service outage.
+    for attempt in range(3):
+        try:
+            out = subprocess.check_output([str(target), 'version'], text=True,
+                                          stderr=subprocess.DEVNULL).strip()
+            if out.startswith('claude-proxy config-v1 source='):
+                return True
+        except (subprocess.CalledProcessError, OSError):
+            pass
+        time.sleep(1 + attempt)
+    return False
 
 
 def main():
@@ -45,13 +71,15 @@ def main():
     try:
         shutil.copyfile(a.candidate, temporary)
         os.chmod(temporary, 0o755)
-        subprocess.run(['codesign', '--force', '--sign', '-', temporary], check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(['codesign', '--verify', '--strict', temporary], check=True)
+        sign(temporary)
         os.replace(temporary, target)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+    if not warm_exec(target):
+        sign(target)
+        if not warm_exec(target):
+            raise SystemExit('New binary killed at exec; running instance left untouched')
     label = 'gui/'+str(os.getuid())+'/com.florianvidal.anthropic-proxy'
     subprocess.run(['launchctl', 'kickstart', '-k', label], check=True)
     c = json.loads(config.read_text())
@@ -76,9 +104,9 @@ def main():
         fd, rollback = tempfile.mkstemp(dir=target.parent, prefix='.claude-proxy-rollback-')
         os.close(fd)
         shutil.copy2(backup, rollback)
-        subprocess.run(['codesign', '--force', '--sign', '-', rollback], check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        sign(rollback)
         os.replace(rollback, target)
+        warm_exec(target)
         subprocess.run(['launchctl', 'kickstart', '-k', label], check=True)
         raise SystemExit('Health failed; previous binary restored')
     print(json.dumps({'healthy': healthy, 'pid': status['pid'], 'sourceHash': a.source_hash,
