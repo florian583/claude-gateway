@@ -85,7 +85,10 @@ def main():
     c = json.loads(config.read_text())
     url = urlsplit('http://'+c['listen'])
     healthy = False
-    for _ in range(20):
+    # The plist grants the old instance up to 150s to drain in-flight streams
+    # before launchd starts the replacement, so the health probe must outwait
+    # that window instead of rolling back a deploy that is merely draining.
+    for _ in range(340):
         conn = http.client.HTTPConnection(url.hostname, url.port, timeout=2)
         try:
             conn.request('GET', '/status')
