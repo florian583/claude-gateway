@@ -130,13 +130,15 @@ def github_pull_request_merge_author(headers, message):
 
     GitHub uses the PR author's profile display name on the generated merge
     commit. The branch head and both parents remain independently audited.
+    Squash merges carry the same metadata on a single-parent commit whose
+    subject ends with the pull request number.
     """
     lines = headers.splitlines()
     parents = [line[7:] for line in lines if line.startswith("parent ")]
     authors = [line[7:] for line in lines if line.startswith("author ")]
     committers = [line[10:] for line in lines if line.startswith("committer ")]
     first_line = message.splitlines()[0] if message.splitlines() else ""
-    if len(parents) != 2 or not all(re.fullmatch(r"[0-9a-f]{40}", parent) for parent in parents):
+    if not parents or not all(re.fullmatch(r"[0-9a-f]{40}", parent) for parent in parents):
         return False
     if len(authors) != 1 or len(committers) != 1:
         return False
@@ -145,6 +147,10 @@ def github_pull_request_merge_author(headers, message):
     if not author or not NOREPLY.fullmatch(author.group(2)):
         return False
     if not committer or committer.groups()[:2] != ("GitHub", "noreply@github.com"):
+        return False
+    if len(parents) == 1:
+        return re.search(r"\(#[1-9][0-9]*\)$", first_line) is not None
+    if len(parents) != 2:
         return False
     if re.fullmatch(r"Merge [0-9a-f]{40} into [0-9a-f]{40}", first_line):
         return True

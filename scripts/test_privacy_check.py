@@ -130,6 +130,36 @@ class PrivacyCheckTests(unittest.TestCase):
             result = self.run_guard(path, "--history")
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_github_generated_squash_merge_author(self):
+        with self.repo() as path:
+            (path / "notes.md").write_text("Generic fixture")
+            self.run_git(path, "add", ".")
+            self.run_git(path, "commit", "-m", "Initial source")
+            parent = self.run_git(path, "rev-parse", "HEAD").stdout.strip()
+            tree = self.run_git(path, "rev-parse", "HEAD^{tree}").stdout.strip()
+            env = self.env()
+            commit_env = env.copy()
+            commit_env.update(
+                GIT_AUTHOR_NAME="Florian Vidal",
+                GIT_AUTHOR_EMAIL="123+dev@users.noreply.github.com",
+                GIT_COMMITTER_NAME="GitHub",
+                GIT_COMMITTER_EMAIL="noreply@github.com",
+            )
+            squash = subprocess.run(
+                ["git", "commit-tree", tree, "-p", parent, "-m", "some feature (#12)"],
+                cwd=path, env=commit_env, text=True, capture_output=True, check=True,
+            ).stdout.strip()
+            raw = self.run_git(path, "cat-file", "commit", squash).stdout
+            headers, message = raw.split("\n\n", 1)
+            self.assertTrue(guard.github_pull_request_merge_author(headers, message), raw)
+            missing_number = subprocess.run(
+                ["git", "commit-tree", tree, "-p", parent, "-m", "some feature"],
+                cwd=path, env=commit_env, text=True, capture_output=True, check=True,
+            ).stdout.strip()
+            raw = self.run_git(path, "cat-file", "commit", missing_number).stdout
+            headers, message = raw.split("\n\n", 1)
+            self.assertFalse(guard.github_pull_request_merge_author(headers, message), raw)
+
     def test_clean_history(self):
         with self.repo() as path:
             (path / "notes.md").write_text("Generic fixture")
