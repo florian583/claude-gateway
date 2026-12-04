@@ -81,6 +81,28 @@ func adaptGatewayToolHistory(payload map[string]any) error {
 		}
 		return out, nil
 	}
+	if system, ok := payload["system"].([]any); ok {
+		adapted := make([]any, 0, len(system))
+		for _, raw := range system {
+			block, ok := raw.(map[string]any)
+			if ok && block["type"] == "text" {
+				adapted = append(adapted, block)
+				continue
+			}
+			encoded, err := json.Marshal(raw)
+			if err != nil {
+				return err
+			}
+			text := map[string]any{"type": "text", "text": "System metadata: " + string(encoded)}
+			if ok {
+				if cache, exists := block["cache_control"]; exists {
+					text["cache_control"] = cache
+				}
+			}
+			adapted = append(adapted, text)
+		}
+		payload["system"] = adapted
+	}
 	messages, _ := payload["messages"].([]any)
 	for _, raw := range messages {
 		message, ok := raw.(map[string]any)
@@ -106,7 +128,7 @@ func adaptGatewayToolHistory(payload map[string]any) error {
 
 func gatewayToolHistoryProvider(variant string) bool {
 	switch variant {
-	case "vercel-gateway", "bigmodel", "ollama-cloud", "kimi-subscription", "opencode-go", "clinepass":
+	case "morph-ultra", "vercel-gateway", "bigmodel", "ollama-cloud", "kimi-subscription", "opencode-go", "clinepass":
 		return true
 	default:
 		return false

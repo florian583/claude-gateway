@@ -38,6 +38,8 @@ type config struct {
 	SourceHash      string                    `json:"-"`
 	Listen          string                    `json:"listen"`
 	AlsoListen      []string                  `json:"alsoListen"`
+	RemoteTokenFile string                    `json:"-"`
+	RemoteListen    []string                  `json:"-"`
 	DefaultProvider string                    `json:"defaultProvider"`
 	Providers       map[string]providerConfig `json:"providers"`
 	Chains          map[string]routeChain     `json:"chains"`
@@ -185,6 +187,7 @@ type requestTrace struct {
 	CandidateCount     int
 	ChainStarted       time.Time
 	ChainBudget        time.Duration
+	Skips              *routeSkips
 }
 
 type releaseReadCloser struct {
@@ -647,17 +650,18 @@ type claudeUsageSnapshot struct {
 }
 
 type claudeUsageCache struct {
-	gate              chan struct{}
-	nextFetch         time.Time
-	globalRetryAt     time.Time
-	credentialRetryAt map[string]time.Time
-	pollCursor        int
-	persistMu         sync.Mutex
-	mu                sync.Mutex
-	workerHistory     map[string][]claudeUsageSnapshot
-	snapshots         map[string]claudeUsageSnapshot
-	refreshing        map[string]chan struct{}
-	retryAt           map[string]time.Time
+	gate               chan struct{}
+	nextFetch          time.Time
+	globalRetryAt      time.Time
+	credentialRetryAt  map[string]time.Time
+	credentialFailures map[string]int
+	pollCursor         int
+	persistMu          sync.Mutex
+	mu                 sync.Mutex
+	workerHistory      map[string][]claudeUsageSnapshot
+	snapshots          map[string]claudeUsageSnapshot
+	refreshing         map[string]chan struct{}
+	retryAt            map[string]time.Time
 }
 
 type claudeUsageRateLimit struct{ delay time.Duration }
@@ -678,8 +682,9 @@ type claudeAccountSticky struct {
 }
 
 type availableClaudeAccount struct {
-	profile  claudeUsageProfile
-	snapshot claudeUsageSnapshot
+	profile        claudeUsageProfile
+	snapshot       claudeUsageSnapshot
+	advisorReplies int
 }
 
 type claudeProfileRoutingLoad struct {
@@ -731,6 +736,7 @@ type metricsSample struct {
 	CostUsdEstimate    float64           `json:"costUsdEstimate,omitempty"`
 	RecordKind         string            `json:"recordKind,omitempty"`
 	Attempt            int               `json:"attempt"`
+	SkipCount          int               `json:"skipCount,omitempty"`
 	CandidateCount     int               `json:"candidateCount,omitempty"`
 	ChainElapsedMS     int64             `json:"chainElapsedMs,omitempty"`
 	RequestedModel     string            `json:"model"`
@@ -1191,6 +1197,8 @@ type proxyServer struct {
 	claudePaidFallbackMu     sync.Mutex
 	claudePaidFallback       claudePaidFallbackState
 	kimiOAuth                map[string]*kimiOAuthManager
+	remoteToken              string
+	remoteListenPorts        map[string]bool
 }
 
 func main() {
@@ -1221,10 +1229,10 @@ func serve(cfg config) error {
 	defer server.events.close()
 	defer server.usageHistory.close()
 
-	handler := server.handler()
+	handler := server.remoteClientGuard(server.handler())
 
 	servers := []*http.Server{}
-	addresses := append([]string{cfg.Listen}, cfg.AlsoListen...)
+	addresses := append(append([]string{cfg.Listen}, cfg.AlsoListen...), cfg.RemoteListen...)
 	if cfg.RigListen != "" {
 		addresses = append(addresses, cfg.RigListen)
 	}
@@ -1254,6 +1262,9 @@ func serve(cfg config) error {
 	log.Printf("anthropic proxy listening on %s providers=%d models=%d", cfg.Listen, len(cfg.Providers), len(cfg.Models))
 	for _, extra := range cfg.AlsoListen {
 		log.Printf("anthropic proxy also listening on %s", extra)
+	}
+	for _, extra := range cfg.RemoteListen {
+		log.Printf("anthropic proxy listening for remote clients on %s", extra)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -1314,6 +1325,13 @@ func (s *proxyServer) handler() http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if s.cfg.Definition != nil && (r.Method != http.MethodPost || (r.URL.Path != "/v1/messages" && r.URL.Path != "/v1/messages/count_tokens")) {
 			writeAPIError(w, http.StatusNotFound, "invalid_request_error", "unsupported local proxy endpoint")
+			return
+		}
+		// API clients send no Origin. A browser always does on a cross-site
+		// POST, and the proxy has no inbound authentication of its own.
+		if origin := r.Header.Get("Origin"); origin != "" {
+			log.Printf("browser-origin request rejected origin=%q path=%s", trimForLog(origin, 120), r.URL.Path)
+			writeAPIError(w, http.StatusForbidden, "permission_error", "browser-origin requests are not accepted")
 			return
 		}
 		if s.draining.Load() {
@@ -1995,6 +2013,13 @@ func newProxyServer(cfg config) (*proxyServer, error) {
 	server.claudeRefreshRunner = func(ctx context.Context, profile claudeUsageProfile) error {
 		return server.refreshProfileCredentials(ctx, profile)
 	}
+	server.remoteToken = loadRemoteClientToken(cfg.RemoteTokenFile)
+	server.remoteListenPorts = map[string]bool{}
+	for _, addr := range cfg.RemoteListen {
+		if _, port, err := net.SplitHostPort(addr); err == nil {
+			server.remoteListenPorts[port] = true
+		}
+	}
 	server.loadClaudeUsageCache()
 	server.loadClaudeAccountPins()
 	return server, nil
@@ -2362,7 +2387,7 @@ func summarizeMetrics(samples []metricsSample, limit int) metricsResponse {
 			continue
 		}
 		if sample.RecordKind == "skip" || metricPolicySkip(sample.FailureReason) {
-			aggregate.PolicySkips++
+			aggregate.PolicySkips += int(sample.recordCount())
 			continue
 		}
 		aggregate.Attempts++
@@ -2429,7 +2454,7 @@ func summarizeMetrics(samples []metricsSample, limit int) metricsResponse {
 func metricPolicySkip(failureReason string) bool {
 	switch failureReason {
 	case "provider_wide_outage", "browser_usage_exhausted", "paid_fallback_suppressed", "provider_limited",
-		"circuit_open", "ollama_reserved_for_deepseek", "chain_budget_reserved", "chain_budget_exhausted", "paid_budget_exhausted", "paid_budget_unavailable":
+		"circuit_open", "ollama_reserved_for_deepseek", "chain_budget_reserved", "chain_budget_exhausted", "paid_budget_exhausted", "paid_budget_unavailable", "context_too_small":
 		return true
 	}
 	return strings.HasPrefix(failureReason, "claude_")
@@ -2443,6 +2468,7 @@ func traceElapsedMS(trace requestTrace) int64 {
 }
 
 func (s *proxyServer) recordAttempt(trace requestTrace, selected, candidate modelConfig, attempt int, started time.Time, status int, fallbackTrigger bool, failureReason string) {
+	trace.Skips.note(failureReason)
 	if selected.Requested == "" || s.metrics == nil {
 		return
 	}
@@ -2477,7 +2503,9 @@ func (s *proxyServer) recordAttempt(trace requestTrace, selected, candidate mode
 		*trace.LastExecution = attemptOutcome{Provider: providerName, Account: candidate.ClaudeProfile, Upstream: candidate.Upstream, Attempt: attempt, Status: status, Reason: failureReason, Executions: trace.Execution.Number}
 	}
 	logFailureDiagnostics(sample)
-	s.metrics.record(sample)
+	for _, ready := range trace.Skips.collect(sample) {
+		s.metrics.record(ready)
+	}
 }
 
 // recordCompletion records the winning attempt after its response body has been
@@ -2736,7 +2764,7 @@ func excludeFromRoutePerformance(sample metricsSample) bool {
 	}
 	switch sample.FailureReason {
 	case "circuit_open", "provider_limited", "client_cancel", "client_cancel_after_stall", "quota_or_rate_limit", "ollama_reserved_for_deepseek",
-		"rate_limited", "thinking_signature_mismatch", "thinking_history_incompatible", "client_invalid", "route_incompatible", "local_network", "chain_deadline":
+		"rate_limited", "thinking_signature_mismatch", "thinking_history_incompatible", "client_invalid", "route_incompatible", "local_network", "chain_deadline", "context_overflow":
 		return true
 	}
 	if sample.Status == http.StatusUnauthorized || sample.Status == http.StatusForbidden {
@@ -4667,6 +4695,9 @@ func resolveClaudeProfileOAuthToken(ctx context.Context, profile claudeUsageProf
 			return cached.token, nil
 		}
 	}
+	if claudeCredentialLoggedOut(profile.CredentialsService) && !claudeLogoutRecheckDue(profile.CredentialsService) {
+		return "", errClaudeLoggedOut
+	}
 	readDone := make(chan struct{})
 	if existing, loaded := claudeCredentialReads.LoadOrStore(profile.CredentialsService, readDone); loaded {
 		select {
@@ -4677,29 +4708,30 @@ func resolveClaudeProfileOAuthToken(ctx context.Context, profile claudeUsageProf
 		}
 	}
 	defer func() { claudeCredentialReads.Delete(profile.CredentialsService); close(readDone) }()
-	commandCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(commandCtx, "security", "find-generic-password", "-s", profile.CredentialsService, "-w")
-	output, err := cmd.Output()
-	if commandCtx.Err() != nil {
-		return "", commandCtx.Err()
-	}
+	output, err := readClaudeKeychainCredential(ctx, profile.CredentialsService)
 	if err != nil {
-		return "", fmt.Errorf("read Claude OAuth credential: %w", err)
+		return "", err
+	}
+	fingerprint := credentialFingerprint(output)
+	claudeLastCredentialRead.Store(profile.CredentialsService, fingerprint)
+	if claudeLogoutCheck(profile, fingerprint) {
+		return "", errClaudeLoggedOut
+	}
+	if output == nil {
+		markClaudeCredentialLoggedOut(profile, fingerprint)
+		return "", fmt.Errorf("no Claude credential in the Keychain: %w", errClaudeLoggedOut)
 	}
 	var credentials struct {
 		ClaudeAIOAuth struct {
-			AccessToken string `json:"accessToken"`
-			ExpiresAt   int64  `json:"expiresAt"`
+			AccessToken  string `json:"accessToken"`
+			RefreshToken string `json:"refreshToken"`
+			ExpiresAt    int64  `json:"expiresAt"`
 		} `json:"claudeAiOauth"`
 	}
 	if err := json.Unmarshal(output, &credentials); err != nil {
 		return "", fmt.Errorf("decode Claude OAuth credential: %w", err)
 	}
 	token := strings.TrimSpace(credentials.ClaudeAIOAuth.AccessToken)
-	if !strings.HasPrefix(token, "sk-ant-oat") {
-		return "", errors.New("Claude Keychain credential does not contain an OAuth token")
-	}
 	expiresAt := time.Time{}
 	if epoch := credentials.ClaudeAIOAuth.ExpiresAt; epoch > 0 {
 		if epoch > 1e12 {
@@ -4709,8 +4741,16 @@ func resolveClaudeProfileOAuthToken(ctx context.Context, profile claudeUsageProf
 		}
 	}
 	cached := cachedClaudeOAuthCredential{token: token, fetchedAt: time.Now(), expiresAt: expiresAt}
+	usable := strings.HasPrefix(token, "sk-ant-oat") && cached.usable(time.Now())
+	if !usable && strings.TrimSpace(credentials.ClaudeAIOAuth.RefreshToken) == "" {
+		markClaudeCredentialLoggedOut(profile, fingerprint)
+		return "", fmt.Errorf("Claude credential expired or missing and holds no refresh token: %w", errClaudeLoggedOut)
+	}
+	if !strings.HasPrefix(token, "sk-ant-oat") {
+		return "", errors.New("Claude Keychain credential does not contain an OAuth token")
+	}
 	claudeOAuthCredentials.Store(profile.CredentialsService, cached)
-	if !cached.usable(time.Now()) {
+	if !usable {
 		return "", errors.New("Claude subscription auth: credential expired; refresh required")
 	}
 	return token, nil
@@ -4838,7 +4878,7 @@ func (s *proxyServer) triggerClaudeOAuthRefresh(profile claudeUsageProfile) {
 }
 
 func (s *proxyServer) triggerClaudeOAuthRefreshWithReason(profile claudeUsageProfile, reason claudeRefreshReason) {
-	if (profile.CachePath == "" && s.cfg.Definition == nil) || profile.CredentialsService == "" || s.claudeRefreshRunner == nil {
+	if (profile.CachePath == "" && s.cfg.Definition == nil) || profile.CredentialsService == "" || s.claudeRefreshRunner == nil || claudeCredentialLoggedOut(profile.CredentialsService) {
 		return
 	}
 	key := filepath.Dir(profile.CachePath) + "\x00" + profile.CredentialsService
@@ -4930,16 +4970,17 @@ func (s *proxyServer) noteClaudeCredentialRefreshResult(profile claudeUsageProfi
 		s.claudeRefreshMu.Lock()
 		delete(s.claudeRefreshFailures, profile.Name)
 		s.claudeRefreshMu.Unlock()
+		clearClaudeCredentialLogout(profile, "credential refresh succeeded")
 		if s.clearClaudeProfileAuthBlock(profile, started...) {
 			log.Printf("Claude OAuth refresh helper profile=%q cleared account auth block", profile.Name)
 		}
 		return
 	}
 	s.claudeRefreshMu.Lock()
-	defer s.claudeRefreshMu.Unlock()
 	// A manual login may have been authenticated by the usage monitor while an
 	// older refresh helper was still running. Its late failure is obsolete.
 	if len(started) > 0 && s.claudeUsageAuthVerified[profile.Name].After(started[0]) {
+		s.claudeRefreshMu.Unlock()
 		return
 	}
 	if s.claudeRefreshFailures == nil {
@@ -4948,12 +4989,15 @@ func (s *proxyServer) noteClaudeCredentialRefreshResult(profile claudeUsageProfi
 	s.claudeRefreshFailures[profile.Name]++
 	failures := s.claudeRefreshFailures[profile.Name]
 	if failures < claudeCredentialQuarantineThreshold {
+		s.claudeRefreshMu.Unlock()
 		return
 	}
 	providerName := s.cfg.ClaudeUsage.Provider + "@" + profile.Name
 	if s.markProviderBlocked(providerName, "auth_quarantined", claudeCredentialQuarantineTTL) {
 		log.Printf("Claude credential quarantine profile=%q failures=%d: refresh keeps failing; account excluded until a refresh succeeds", profile.Name, failures)
 	}
+	s.claudeRefreshMu.Unlock()
+	quarantineFailedRefresh(profile)
 }
 
 // reconcileClaudeCredentialQuarantine applies consecutive-refresh-failure
@@ -5622,8 +5666,12 @@ func (s *proxyServer) chooseClaudeAccountWithPolicy(available []availableClaudeA
 	}
 	if !stickyAvailable {
 		// Fresh conversation or broken pin: spread new pins across accounts by
-		// in-flight load first, then lowest measured usage.
+		// in-flight load first, then lowest measured usage. An account that
+		// can read more of the conversation's advisor replies goes first.
 		sort.SliceStable(available, func(i, j int) bool {
+			if available[i].advisorReplies != available[j].advisorReplies {
+				return available[i].advisorReplies > available[j].advisorReplies
+			}
 			iKey := claudeProfileRegistryKey(available[i].profile)
 			jKey := claudeProfileRegistryKey(available[j].profile)
 			if headroomFirst {
@@ -5708,7 +5756,10 @@ func (s *proxyServer) selectClaudeProfile(ctx context.Context, r *http.Request, 
 		blocked, state := s.providerBlockForCandidate(runtimeKey, candidate)
 		if candidate.AccountScope == "pinned" {
 			blocked, state = s.providerBlocked(runtimeKey)
-			blocked = blocked && (state.Reason == "auth_unavailable" || state.Reason == "auth_exhausted" || state.Reason == "auth_quarantined" || isQuotaReason(state.Reason))
+			blocked = blocked && (state.Reason == "auth_unavailable" || state.Reason == "auth_exhausted" || state.Reason == "auth_quarantined" || state.Reason == claudeLoggedOutReason || isQuotaReason(state.Reason))
+		}
+		if !blocked && claudeCredentialLoggedOut(profile.CredentialsService) {
+			blocked, state.Reason = true, claudeLoggedOutReason
 		}
 		if blocked {
 			failures = append(failures, profile.Name+":"+firstNonEmpty(state.Reason, "blocked"))
@@ -5730,7 +5781,11 @@ func (s *proxyServer) selectClaudeProfile(ctx context.Context, r *http.Request, 
 			failures = append(failures, profile.Name+":"+reason)
 			continue
 		}
-		available = append(available, availableClaudeAccount{profile: profile, snapshot: snapshot})
+		account := availableClaudeAccount{profile: profile, snapshot: snapshot}
+		if counts := advisorOrganizationsFromRequest(r); len(counts) > 0 {
+			account.advisorReplies = counts[s.claudeProfileOrganization(profile)]
+		}
+		available = append(available, account)
 	}
 	if len(available) > 0 {
 		chosen, release, stickyChanged := s.chooseClaudeAccountWithPolicy(available, stickyKey, stickyProfile, reserve, s.preserveSonnetSubscriptionOrder(candidate), candidate.AccountStickySeconds)
@@ -5810,6 +5865,7 @@ func (s *proxyServer) bindClaudeAccount(ctx context.Context, r *http.Request, se
 	}
 	stickyKey := routingStickyKey(selected, payload)
 	reserve = reserve && firstNonEmpty(selected.Provider, s.cfg.DefaultProvider) == s.cfg.ClaudeUsage.Provider
+	r = withAdvisorOrganizations(r, advisorOrganizationCounts(payload))
 	selectionStarted := time.Now()
 	profile, _, release, err := s.selectClaudeProfile(ctx, r, stickyKey, reserve, selected)
 	selectionMS := time.Since(selectionStarted).Milliseconds()
@@ -6145,21 +6201,33 @@ func (s *proxyServer) refreshClaudeUsageProfiles(ctx context.Context, force bool
 		// Shared admission also serializes request-time cache misses.
 		refreshCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		token, err := resolveClaudeProfileOAuthToken(refreshCtx, profile)
+		if errors.Is(err, errClaudeLoggedOut) {
+			cancel()
+			continue
+		}
 		if err != nil {
 			failed = true
 			s.claudeUse.mu.Lock()
 			if s.claudeUse.credentialRetryAt == nil {
 				s.claudeUse.credentialRetryAt = map[string]time.Time{}
 			}
-			s.claudeUse.credentialRetryAt[profile.CredentialsService] = time.Now().Add(time.Minute)
+			if s.claudeUse.credentialFailures == nil {
+				s.claudeUse.credentialFailures = map[string]int{}
+			}
+			s.claudeUse.credentialFailures[profile.CredentialsService]++
+			delay := credentialRetryDelay(s.claudeUse.credentialFailures[profile.CredentialsService])
+			s.claudeUse.credentialRetryAt[profile.CredentialsService] = time.Now().Add(delay)
 			s.claudeUse.mu.Unlock()
-			log.Printf("Claude usage background credentials unavailable profile=%q", profile.Name)
+			log.Printf("Claude usage background credentials unavailable profile=%q retry_in=%s", profile.Name, delay)
 			if refreshCtx.Err() == nil {
 				s.triggerClaudeOAuthRefresh(profile)
 			}
 			cancel()
 			continue
 		}
+		s.claudeUse.mu.Lock()
+		delete(s.claudeUse.credentialFailures, profile.CredentialsService)
+		s.claudeUse.mu.Unlock()
 		auth := "Bearer " + token
 		if !force {
 			s.claudeUse.mu.Lock()
@@ -6659,20 +6727,6 @@ func extendCacheControlTTL(body []byte) []byte {
 	return out
 }
 
-func imageCompatibleCandidates(candidates []modelConfig) ([]modelConfig, bool) {
-	compatible := make([]modelConfig, 0, len(candidates))
-	for _, candidate := range candidates {
-		if candidate.SupportsImages != nil && !*candidate.SupportsImages {
-			continue
-		}
-		compatible = append(compatible, candidate)
-	}
-	if len(compatible) == len(candidates) {
-		return candidates, false
-	}
-	return compatible, true
-}
-
 func documentCompatibleCandidates(candidates []modelConfig) ([]modelConfig, bool) {
 	compatible := make([]modelConfig, 0, len(candidates))
 	for _, candidate := range candidates {
@@ -7005,6 +7059,15 @@ func (s *proxyServer) tryUpstreamCountTokens(w http.ResponseWriter, r *http.Requ
 	countRequest := r.WithContext(countCtx)
 	if s.cfg.Providers[providerName].Variant == "opencode-go" {
 		countRequest = withOpenCodeSession(countRequest, payload)
+	}
+	if providerName == s.cfg.ClaudeUsage.Provider && s.cfg.Definition != nil {
+		if _, chosen := selectedClaudeProfile(countRequest); !chosen {
+			profile, ok := s.countTokensClaudeProfile(countRequest, providerName, selected)
+			if !ok {
+				return false
+			}
+			countRequest = withSelectedClaudeProfile(countRequest, profile)
+		}
 	}
 	// Counting is a capability probe, never an inference fallback cascade.
 	started := time.Now()
@@ -7464,17 +7527,7 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 	if !countTokens {
 		requestTypes = requestContentTypes(payload)
 	}
-	if !countTokens && (requestTypes["image"] || requestTypes["image_url"] || requestTypes["input_image"]) {
-		if compatible, changed := imageCompatibleCandidates(candidates); changed {
-			candidates = compatible
-			if len(candidates) == 0 {
-				return upstreamResponse{}, &requestCompatibilityError{message: fmt.Sprintf("model %q has no image-capable route", selected.Requested)}
-			}
-			if s.cfg.Logging.DebugRequests {
-				log.Printf("image compatibility route model=%q candidates=%d; skipping non-vision models", selected.Requested, len(candidates))
-			}
-		}
-	}
+	requestImages := requestTypes["image"] || requestTypes["image_url"] || requestTypes["input_image"]
 	if !countTokens && (requestTypes["document"] || requestTypes["input_document"]) {
 		if compatible, changed := documentCompatibleCandidates(candidates); changed {
 			candidates = compatible
@@ -7527,7 +7580,27 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 	if s.cfg.Definition == nil {
 		candidates = s.deferInstabilityQuarantinedCandidates(r, candidates)
 	}
+	var textOnlyBody []byte
+	var textOnlyPayload map[string]any
+	advisorRequests := map[string]adaptedRequest{}
+	advisorRejected := false
+	var overflow *upstreamResponse
+	overflowTokens := 0
+	if requestImages {
+		candidates = s.imageCapableFirst(candidates)
+	}
 	attempts := s.expandClaudeAccountAttempts(r, candidates, selected)
+	if requestTypes["advisor_redacted_result"] {
+		counts := advisorOrganizationsFromRequest(r)
+		if counts == nil {
+			counts = advisorOrganizationCounts(payload)
+		}
+		selectedName := ""
+		if profile, ok := selectedClaudeProfile(r); ok {
+			selectedName = profile.Name
+		}
+		attempts = s.preferAdvisorAccounts(attempts, counts, selectedName)
+	}
 	initialReservation, _ := r.Context().Value(claudeAccountReservationContextKey{}).(claudeAccountReservation)
 	initialReservationKey := claudeProfileRegistryKey(initialReservation.profile)
 	trace := requestTrace{
@@ -7544,7 +7617,13 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 		CandidateCount: len(attempts),
 		ChainStarted:   time.Now(),
 		ChainBudget:    fallbackChainHeaderBudget(body),
+		Skips:          &routeSkips{},
 	}
+	defer func() {
+		if held := trace.Skips.flush(); held != nil && s.metrics != nil {
+			s.metrics.record(*held)
+		}
+	}()
 	trace.Ingress, _ = r.Context().Value(proxyIngressContextKey{}).(time.Time)
 	if selectionMS, ok := r.Context().Value(accountSelectionTimingKey{}).(int64); ok {
 		trace.AccountSelectionMS = &selectionMS
@@ -7576,6 +7655,10 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 		// A policy skip must not inherit timing/concurrency from a prior leg.
 		trace.Execution, trace.Timing = nil, nil
 		trace.HeadersMS, trace.FirstEventMS = 0, 0
+		if overflowTokens > 0 && accountAttempt.model.ContextWindow <= overflowTokens {
+			s.recordAttempt(trace, selected, accountAttempt.model, i, time.Now(), 0, i < len(attempts)-1, "context_too_small")
+			continue
+		}
 		if ctx.Err() != nil {
 			return upstreamResponse{}, ctx.Err()
 		}
@@ -7650,6 +7733,10 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 			lastErr = fmt.Errorf("provider %s subscription usage exhausted", providerName)
 			continue
 		}
+		if providerName == s.cfg.ClaudeUsage.Provider && accountAttempt.profile.CredentialsService != "" && claudeCredentialLoggedOut(accountAttempt.profile.CredentialsService) {
+			s.recordAttempt(trace, selected, candidate, i, time.Now(), 0, i < len(attempts)-1, claudeLoggedOutSkipKind)
+			continue
+		}
 		if allowed, reason := s.claudeSubscriptionAllowed(ctx, attemptRequest, candidate); !allowed {
 			if reason == "configured_quota_limit" {
 				paidEvidence[evidenceKey] = "quota-exhausted"
@@ -7664,6 +7751,7 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 				}
 				s.recordAttempt(trace, selected, candidate, i, time.Now(), 0, i < len(attempts)-1, "claude_"+reason)
 				if reason == "configured_quota_limit" {
+					trace.Skips.noteClaudeReset(s.claudeQuotaResetAt(ctx, attemptRequest, candidate))
 					// Later exhausted accounts must not disguise an earlier actual
 					// upstream throttle as a gateway/network failure.
 					var previousLimit *upstreamRateLimitError
@@ -7679,7 +7767,7 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 				continue
 			}
 		}
-		if blocked, state := s.providerBlockForCandidate(runtimeProviderName, candidate); blocked {
+		if blocked, state := s.providerBlockForCandidate(runtimeProviderName, candidate); blocked && !(state.Reason == providerCredentialRejectedReason && s.rejectedKeyReplaced(providerName, runtimeProviderName, candidate)) {
 			if strings.HasPrefix(state.Reason, "instability_") && containsString(selected.PaidFallbackOn, "route-unavailable") {
 				paidEvidence[evidenceKey] = "route-unavailable"
 			}
@@ -7704,6 +7792,7 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 					log.Printf("provider limited, skipping provider=%s upstream=%q model=%q reason=%q until=%s", providerName, candidate.Upstream, candidate.Requested, state.Reason, state.BlockedUntil.UTC().Format(time.RFC3339))
 				}
 				s.recordAttempt(trace, selected, candidate, i, time.Now(), 0, i < len(attempts)-1, "provider_limited")
+				trace.Skips.noteRetry(state.BlockedUntil)
 				lastErr = fmt.Errorf("provider %s limited until %s", providerName, state.BlockedUntil.UTC().Format(time.RFC3339))
 				if isQuotaReason(state.Reason) || state.Reason == temporaryRateLimitReason {
 					lastErr = &upstreamRateLimitError{retryAt: state.BlockedUntil, reason: state.Reason}
@@ -7741,6 +7830,30 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 		candidateBody, candidatePayload := body, payload
 		if !s.nativeAdvisorCandidate(candidate) {
 			candidateBody, candidatePayload = fallbackBody, fallbackPayload
+		} else if requestTypes["advisor_redacted_result"] {
+			org := ""
+			if !advisorRejected {
+				org = s.claudeProfileOrganization(accountAttempt.profile)
+			}
+			if advisorRejected || org != "" {
+				adapted, ok := advisorRequests[org]
+				if !ok {
+					var replaced int
+					adapted.body, adapted.payload, replaced = replaceForeignAdvisorResults(body, payload, org)
+					advisorRequests[org] = adapted
+					if replaced > 0 {
+						log.Printf("advisor history adapted request=%s profile=%q replaced=%d", trace.ID, accountAttempt.profile.Name, replaced)
+					}
+				}
+				candidateBody, candidatePayload = adapted.body, adapted.payload
+			}
+		}
+		if requestImages && !s.candidateReadsImages(candidate) {
+			if textOnlyPayload == nil {
+				textOnlyBody, textOnlyPayload = replaceImageBlocks(fallbackBody, fallbackPayload)
+			}
+			candidateBody, candidatePayload = textOnlyBody, textOnlyPayload
+			log.Printf("image fallback request=%s provider=%s upstream=%q images replaced with text notes", trace.ID, providerName, candidate.Upstream)
 		}
 		attemptBody, err := s.buildAttemptBody(candidateBody, candidatePayload, candidate, providerName, r.URL.Path)
 		transformMS := time.Since(transformStarted).Milliseconds()
@@ -7844,7 +7957,10 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 			failureReason := "transport"
 			if authFailure {
 				failureReason = "auth_unavailable"
-				if providerName == s.cfg.ClaudeUsage.Provider {
+				if providerName == s.cfg.ClaudeUsage.Provider && errors.Is(err, errClaudeLoggedOut) {
+					failureReason = claudeLoggedOutReason
+					s.markProviderBlocked(runtimeProviderName, claudeLoggedOutReason, claudeLogoutRecheck)
+				} else if providerName == s.cfg.ClaudeUsage.Provider {
 					// Credential resolution can fail before an upstream HTTP
 					// response (missing/invalid Keychain OAuth). Cool the exact
 					// Claude profile so every request does not retry it, while
@@ -8126,6 +8242,9 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 		networkRecovered = true
 		unstable := false
 		responseFailureReason := ""
+		if !countTokens && providerName != s.cfg.ClaudeUsage.Provider && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+			s.blockRejectedCredentials(providerName, runtimeProviderName, candidate, resp.StatusCode)
+		}
 		// Inspect every 429, including the final/only candidate. Otherwise a
 		// single-model route hammers a throttled upstream on every SDK retry.
 		if resp.StatusCode == http.StatusTooManyRequests {
@@ -8140,6 +8259,7 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 			limitErr := s.rateLimitResponse(providerName, runtimeProviderName, candidate, resp.Header, errorBody, !countTokens)
 			responseFailureReason = limitErr.reason
 			lastErr = limitErr
+			trace.Skips.noteRetry(limitErr.retryAt)
 			if resp.Header.Get("Retry-After") == "" {
 				resp.Header.Set("Retry-After", limitErr.retryAfter())
 			}
@@ -8205,6 +8325,9 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 				continue
 			}
 			routeIncompatible := readErr == nil && providerSpecificRequestIncompatibility(resp.StatusCode, errorBody)
+			if routeIncompatible && providerName == s.cfg.ClaudeUsage.Provider && advisorResultRejected(errorBody) {
+				advisorRejected = true
+			}
 			if routeIncompatible {
 				paidEvidence[evidenceKey] = "route-unavailable"
 				if !countTokens {
@@ -8249,14 +8372,23 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 				// The upstream affirmatively rejected the request payload
 				// itself (too long, malformed): every leg would fail the same
 				// way, so stop the chain. Context overflow is normalized to
-				// Claude Code's non-retryable 413 prompt_too_long contract.
+				// Claude Code's non-retryable 413 prompt_too_long contract; a
+				// later route whose window holds the prompt still gets it, and
+				// the 413 returns only when none of those routes answers.
 				originalStatus := resp.StatusCode
 				if normalizedBody, normalized := normalizeContextOverflowResponse(resp, errorBody); normalized {
 					errorBody = normalizedBody
 					log.Printf("context overflow normalized model=%q provider=%s upstream=%q status=%d->%d", candidate.Requested, providerName, candidate.Upstream, originalStatus, resp.StatusCode)
 				}
-				log.Printf("provider fallback vetoed by body request=%s model=%q provider=%s upstream=%q status=%d body=%q", trace.ID, candidate.Requested, providerName, candidate.Upstream, resp.StatusCode, trimForLog(string(errorBody), 240))
 				resp.Body = io.NopCloser(bytes.NewReader(errorBody))
+				if tokens := overflowPromptTokens(errorBody); tokens > 0 && overflow == nil && laterAttemptFits(attempts[i+1:], tokens) {
+					overflow = &upstreamResponse{resp: resp, providerName: providerName, model: candidate, attempt: i, started: attemptStarted, trace: trace, failureReason: "client_invalid"}
+					overflowTokens = tokens
+					s.recordAttempt(trace, selected, candidate, i, attemptStarted, resp.StatusCode, true, "context_overflow")
+					log.Printf("provider fallback context overflow request=%s provider=%s upstream=%q promptTokens=%d; trying routes with a larger window", trace.ID, providerName, candidate.Upstream, tokens)
+					continue
+				}
+				log.Printf("provider fallback vetoed by body request=%s model=%q provider=%s upstream=%q status=%d body=%q", trace.ID, candidate.Requested, providerName, candidate.Upstream, resp.StatusCode, trimForLog(string(errorBody), 240))
 			} else {
 				fourXXClassified = resp.StatusCode >= http.StatusBadRequest && resp.StatusCode < http.StatusInternalServerError
 				// Opaque 4xx with no recognizable cause (e.g. OpenCode Go's
@@ -8305,6 +8437,9 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 		if responseFailureReason == "client_invalid" && !countTokens {
 			s.resetCircuitAfter(runtimeProviderName, candidate, attemptStarted)
 		}
+		if !countTokens && resp.StatusCode < http.StatusBadRequest {
+			s.observeMorphAllowance(providerName, runtimeProviderName, candidate, resp.Header)
+		}
 		if !countTokens && providerName == s.cfg.ClaudeUsage.Provider && resp.StatusCode < http.StatusBadRequest {
 			s.clearClaudeServiceFailures()
 			profile := s.claudeProfileForRequest(attemptRequest)
@@ -8313,9 +8448,20 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 				log.Printf("Claude account failover request=%s listener=%q from=%q to=%q reason=account_local_exhaustion", trace.ID, requestListenerPort(r), accountAttempt.fromProfile, profile.Name)
 			}
 		}
+		if overflow != nil && resp.StatusCode >= http.StatusBadRequest {
+			_ = resp.Body.Close()
+			return *overflow, nil
+		}
 		return upstreamResponse{resp: resp, providerName: providerName, model: candidate, attempt: i, started: attemptStarted, trace: trace, unstable: unstable, failureReason: responseFailureReason, emptyCompletion: emptyCompletion}, nil
 	}
+	if overflow != nil {
+		return *overflow, nil
+	}
 	if lastErr != nil {
+		var limitErr *upstreamRateLimitError
+		if errors.As(lastErr, &limitErr) {
+			return upstreamResponse{}, trace.Skips.rateLimitError(selected.Requested, limitErr)
+		}
 		return upstreamResponse{}, lastErr
 	}
 	return upstreamResponse{}, fmt.Errorf("all fallback providers failed; last status=%d body=%s", lastStatus, trimForLog(string(lastBody), 240))
@@ -9216,6 +9362,12 @@ func providerSpecificRequestIncompatibility(status int, body []byte) bool {
 		return false
 	}
 	text := strings.ToLower(string(body))
+	if advisorResultRejected(body) {
+		return true
+	}
+	if strings.Contains(text, "system blocks must be of type 'text'") {
+		return true
+	}
 	if strings.Contains(text, "deferred custom tools are only supported") && strings.Contains(text, "implement deferral") {
 		return true
 	}
@@ -9363,7 +9515,9 @@ var skippedHeaders = map[string]bool{
 
 func copyHeaders(dst, src http.Header) {
 	for key, values := range src {
-		if skippedHeaders[http.CanonicalHeaderKey(key)] {
+		canonical := http.CanonicalHeaderKey(key)
+		// An upstream CORS grant must not let browser pages read local replies.
+		if skippedHeaders[canonical] || strings.HasPrefix(canonical, "Access-Control-") {
 			continue
 		}
 		dst.Del(key)

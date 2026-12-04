@@ -132,3 +132,78 @@ func TestTokenPassRestrictionDoesNotInventQuotaEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestMorphSystemBlocksAdaptedWithoutMutatingNative(t *testing.T) {
+	raw := []byte(`{"system":[{"type":"text","text":"instructions"},{"type":"tool_reference","tool_name":"lookup"}],"messages":[{"role":"user","content":"hello"}]}`)
+	var payload map[string]any
+	json.Unmarshal(raw, &payload)
+	s := &proxyServer{cfg: config{Providers: map[string]providerConfig{"morph": {Variant: "morph-ultra"}, "native": {Variant: "claude-subscription"}}}}
+	body, err := s.buildAttemptBody(raw, payload, modelConfig{}, "morph", "/v1/messages")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	json.Unmarshal(body, &got)
+	for _, v := range got["system"].([]any) {
+		if v.(map[string]any)["type"] != "text" {
+			t.Fatalf("unsupported system block: %s", body)
+		}
+	}
+	if !bytes.Contains(body, []byte("lookup")) {
+		t.Fatal("system history lost")
+	}
+	native, err := s.buildAttemptBody(raw, payload, modelConfig{}, "native", "/v1/messages")
+	if err != nil || !bytes.Equal(native, raw) {
+		t.Fatal("native request modified")
+	}
+}
+func TestSystemBlockCapabilityErrorFallsBack(t *testing.T) {
+	body := []byte(`{"error":{"type":"invalid_request_error","message":"system blocks must be of type 'text'"}}`)
+	if !providerSpecificRequestIncompatibility(400, body) {
+		t.Fatal("provider system schema rejection stopped fallback")
+	}
+}
+
+func TestMorphSystemRejectionFallsBackWithoutProviderQuarantine(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"system blocks must be of type 'text'"}}`))
+	}))
+	defer primary.Close()
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"type":"message"}`))
+	}))
+	defer fallback.Close()
+	server, err := newProxyServer(config{
+		Providers:  map[string]providerConfig{"primary": {BaseURL: primary.URL}, "fallback": {BaseURL: fallback.URL}},
+		Quarantine: providerQuarantineConfig{Enabled: true, SignalThreshold: 1, WindowSeconds: 300, BaseSeconds: 300, MaxSeconds: 300},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected := modelConfig{Requested: "glm", Provider: "primary", Upstream: "glm", Fallbacks: []modelConfig{{Provider: "fallback", Upstream: "glm"}}}
+	body := []byte(`{"model":"glm","messages":[]}`)
+	response, err := server.doWithFallbacks(context.Background(), httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body)), body, map[string]any{"model": "glm"}, selected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.resp.Body.Close()
+	if response.providerName != "fallback" {
+		t.Fatalf("provider=%q, want fallback", response.providerName)
+	}
+	if blocked, state := server.providerBlocked("primary"); blocked || state.InstabilitySignals != 0 {
+		t.Fatalf("route incompatibility poisoned provider: %#v", state)
+	}
+}
+
+func TestAdvisorResultProviderRejectionAllowsFallback(t *testing.T) {
+	body := []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"Advisor tool result content could not be processed."}}`)
+	if !providerSpecificRequestIncompatibility(400, body) {
+		t.Fatal("provider-bound advisor history stopped fallback")
+	}
+	malformed := []byte(`{"error":{"type":"invalid_request_error","message":"tool_result must reference a tool_use"}}`)
+	if providerSpecificRequestIncompatibility(400, malformed) {
+		t.Fatal("malformed tool history must remain a client error")
+	}
+}
