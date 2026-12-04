@@ -441,11 +441,12 @@ type metricsConfig struct {
 }
 
 type loggingConfig struct {
-	Path          string           `json:"path"`
-	MaxBytes      int64            `json:"maxBytes"`
-	Backups       int              `json:"backups"`
-	DebugRequests bool             `json:"debugRequests"`
-	ErrorTrace    errorTraceConfig `json:"errorTrace,omitempty"`
+	Path           string           `json:"path"`
+	MaxBytes       int64            `json:"maxBytes"`
+	Backups        int              `json:"backups"`
+	DebugRequests  bool             `json:"debugRequests"`
+	LogCompletions bool             `json:"logCompletions"`
+	ErrorTrace     errorTraceConfig `json:"errorTrace,omitempty"`
 }
 
 // adaptiveRoutingConfig reorders a model's configured candidates from recent
@@ -7168,7 +7169,7 @@ func (s *proxyServer) logCompletion(r *http.Request, model modelConfig, provider
 		errKind = "missing_stop_reason"
 		errMsg = "message_stop received without a preceding stop_reason; converted to error event"
 	}
-	if !s.cfg.Logging.DebugRequests && attempt == 0 && status < http.StatusBadRequest && errKind == "" {
+	if !s.cfg.Logging.DebugRequests && !s.cfg.Logging.LogCompletions && attempt == 0 && status < http.StatusBadRequest && errKind == "" {
 		return
 	}
 	log.Printf(

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -227,4 +229,40 @@ func TestClaudePoolRetentionHoldsFallbackWhileQuotaHeadroom(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLogCompletionsGateControlsHappyPathSilence(t *testing.T) {
+	newServer := func(logCompletions bool) *proxyServer {
+		return &proxyServer{cfg: config{Logging: loggingConfig{LogCompletions: logCompletions}}}
+	}
+	capture := func(t *testing.T, fn func()) string {
+		t.Helper()
+		var buf bytes.Buffer
+		prev := log.Writer()
+		log.SetOutput(&buf)
+		defer log.SetOutput(prev)
+		fn()
+		return buf.String()
+	}
+	call := func(s *proxyServer) {
+		r := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		stats := &streamStats{}
+		s.logCompletion(r, modelConfig{Requested: "glm-5.4"}, "ollama", 0, http.StatusOK, time.Now().Add(-50*time.Millisecond), time.Now(), nil, stats)
+	}
+
+	t.Run("silent by default", func(t *testing.T) {
+		out := capture(t, func() { call(newServer(false)) })
+		if strings.Contains(out, "request complete") {
+			t.Fatalf("expected silence without logCompletions, got %q", out)
+		}
+	})
+	t.Run("logged when enabled", func(t *testing.T) {
+		out := capture(t, func() { call(newServer(true)) })
+		if !strings.Contains(out, "request complete") {
+			t.Fatalf("expected completion log with logCompletions, got %q", out)
+		}
+		if !strings.Contains(out, `model="glm-5.4"`) {
+			t.Fatalf("expected model attribution in log line, got %q", out)
+		}
+	})
 }
