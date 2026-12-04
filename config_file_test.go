@@ -269,3 +269,14 @@ func TestExplicitNonLoopbackListener(t *testing.T) {
 		t.Fatal("listener changed")
 	}
 }
+
+func TestLogCompletionsFileWiring(t *testing.T) {
+	f := testConfig("https://example.com", "anthropic")
+	if compileFixture(t, f).Logging.LogCompletions {
+		t.Fatal("logCompletions must default off")
+	}
+	f.LogCompletions = true
+	if !compileFixture(t, f).Logging.LogCompletions {
+		t.Fatal("logCompletions file key must reach runtime logging config")
+	}
+}

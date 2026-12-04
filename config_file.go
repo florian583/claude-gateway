@@ -33,6 +33,7 @@ type fileConfig struct {
 	ProviderQuarantine     *providerQuarantineConfig        `json:"providerQuarantine,omitempty"`
 	StateDir               string                           `json:"stateDir"`
 	ErrorTrace             errorTraceConfig                 `json:"errorTrace,omitempty"`
+	LogCompletions         bool                             `json:"logCompletions,omitempty"`
 	Client                 clientDefinition                 `json:"client"`
 	Profiles               map[string]profileDefinition     `json:"profiles"`
 	AccountPools           map[string]accountPoolDefinition `json:"accountPools"`
@@ -414,6 +415,7 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 		return config{}, e
 	}
 	cfg.Logging.ErrorTrace = f.ErrorTrace
+	cfg.Logging.LogCompletions = f.LogCompletions
 	for _, id := range sortedKeys(f.Profiles) {
 		p := f.Profiles[id]
 		if !validID(id) {
