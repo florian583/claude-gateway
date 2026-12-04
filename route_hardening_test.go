@@ -170,3 +170,61 @@ func TestMorphAllowanceRestsRoute(t *testing.T) {
 		t.Fatal("non-Morph provider rested")
 	}
 }
+
+func TestClaudePoolRetentionHoldsFallbackWhileQuotaHeadroom(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		fiveHour   float64
+		wantFlash  int32
+		wantStatus int
+	}{
+		{"headroom holds the cascade", 10, 0, http.StatusTooManyRequests},
+		{"exhaustion releases the cascade", 100, 1, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var claude, flash atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/flash" {
+					flash.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					io.WriteString(w, testMessageResponse)
+					return
+				}
+				claude.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				io.WriteString(w, `{"error":{"type":"rate_limit_error","message":"per-minute throttle"}}`)
+			}))
+			defer upstream.Close()
+			f := testClaudeConfig(t)
+			p := f.Providers["endpoint"]
+			p.Usage = usageDefinition{Mode: "api", PollIntervalSeconds: 60}
+			f.Providers["endpoint"] = p
+			f.Providers["flash"] = providerDefinition{Protocol: "anthropic", BaseURL: "https://example.invalid", MessagesPath: "/flash", Billing: "subscription", Auth: authDefinition{Type: "env", Name: "RETENTION_TEST_KEY"}}
+			m := f.Models["model"]
+			m.Provider = "flash"
+			m.Upstream = "glm-5.3-flash"
+			f.Models["flash"] = m
+			f.Chains["main"] = chainDefinition{Steps: []chainStep{{Model: "model"}, {Model: "flash"}}}
+			t.Setenv("RETENTION_TEST_KEY", "test-only-token")
+			cfg := compileFixture(t, f)
+			for id, provider := range cfg.Providers {
+				provider.BaseURL = upstream.URL
+				cfg.Providers[id] = provider
+			}
+			seedTestCredentials(t, cfg)
+			s := testProxy(t, cfg)
+			s.claudeUse.snapshots = map[string]claudeUsageSnapshot{}
+			for _, name := range []string{"first", "second"} {
+				s.claudeUse.snapshots[name] = claudeUsageSnapshot{Profile: name, Source: "oauth-api", FetchedAt: time.Now(), FiveHour: claudeUsageWindow{Utilization: tc.fiveHour, ResetsAt: time.Now().Add(time.Hour)}}
+			}
+			out := sendTestRequest(s, plainTestRequest)
+			if flash.Load() != tc.wantFlash {
+				t.Fatalf("flash calls=%d want %d (claude=%d status=%d body=%s)", flash.Load(), tc.wantFlash, claude.Load(), out.Code, out.Body.String())
+			}
+			if out.Code != tc.wantStatus {
+				t.Fatalf("status=%d want %d body=%s", out.Code, tc.wantStatus, out.Body.String())
+			}
+		})
+	}
+}

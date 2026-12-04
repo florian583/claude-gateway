@@ -5721,6 +5721,52 @@ func (s *proxyServer) chooseClaudeAccountWithPolicy(available []availableClaudeA
 	}, stickyChanged
 }
 
+// claudePoolTransientCapacity reports whether any pool account still has quota
+// headroom for the candidate, independent of its transient rate-limit state.
+// The returned time is the soonest rate-limit block expiry across the pool,
+// used as the retry hint when headroom exists but every account is busy.
+func (s *proxyServer) claudePoolTransientCapacity(ctx context.Context, r *http.Request, candidate modelConfig) (time.Time, bool) {
+	if s.cfg.ClaudeUsage.Provider == "" {
+		return time.Time{}, false
+	}
+	soonest := time.Time{}
+	capacity := false
+	for _, profile := range s.profilesForCandidate(candidate, r) {
+		// Capacity means the account would be eligible for this candidate but
+		// for a transient rate-limit block: hard blocks (auth, quota, outage),
+		// quota exhaustion, and worker-reserve segregation are all genuine
+		// absence of capacity, and the cascade must proceed for them.
+		if claudeCredentialLoggedOut(profile.CredentialsService) {
+			continue
+		}
+		runtimeKey := s.cfg.ClaudeUsage.Provider + "@" + profile.Name
+		blocked, state := s.providerBlockForCandidate(runtimeKey, candidate)
+		if blocked && state.Reason != temporaryRateLimitReason {
+			continue
+		}
+		if blocked {
+			if soonest.IsZero() || state.BlockedUntil.Before(soonest) {
+				soonest = state.BlockedUntil
+			}
+		}
+		snapshot, err := s.claudeUsageStatusSnapshotContext(ctx, profile)
+		if err != nil {
+			continue
+		}
+		if !s.snapshotAllowedForCandidate(snapshot, candidate) {
+			continue
+		}
+		if s.claudeWorkerReserveReason(snapshot, candidate) != "" {
+			continue
+		}
+		capacity = true
+	}
+	if soonest.IsZero() {
+		soonest = time.Now().Add(20 * time.Second)
+	}
+	return soonest, capacity
+}
+
 func (s *proxyServer) selectClaudeProfile(ctx context.Context, r *http.Request, stickyKey string, reserve bool, candidate modelConfig) (claudeUsageProfile, claudeUsageSnapshot, func(), error) {
 	listener := s.listenerClaudeProfile(r)
 	if !s.cfg.ClaudeUsage.AutoSelectAccounts {
@@ -7629,6 +7675,11 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 		trace.AccountSelectionMS = &selectionMS
 	}
 	var lastErr error
+	// A transient upstream throttle anywhere in the chain is more actionable
+	// than a terminal policy or exhaustion error: the client must receive the
+	// retryable 429 with its Retry-After, not a bare 502 it tight-loops on.
+	var firstRateLimitErr *upstreamRateLimitError
+	claudePoolVisited := false
 	var lastStatus int
 	var lastBody []byte
 	anthropicServiceOutage := false
@@ -7674,9 +7725,40 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 			candidate.Requested = selected.Requested
 		}
 		providerName := firstNonEmpty(candidate.Provider, s.cfg.DefaultProvider)
+		// A chain that started inside the Claude subscription pool must not leave
+		// it while any pool account still has quota headroom: a per-minute rate
+		// limit is transient, the capacity exists, and cascading would burn the
+		// fallback subscriptions (or metered budget) the design reserves for
+		// genuine exhaustion. The client receives the retryable 429 instead and
+		// the next attempt re-enters the pool when a rate window opens. Chains
+		// that never enter the pool (deepseek/haiku lanes) are unaffected.
+		if s.cfg.Definition != nil && claudePoolVisited && providerName != s.cfg.ClaudeUsage.Provider {
+			if retryAt, ok := s.claudePoolTransientCapacity(ctx, r, selected); ok {
+				if firstRateLimitErr != nil {
+					lastErr = firstRateLimitErr
+				} else {
+					lastErr = &upstreamRateLimitError{
+						retryAt: retryAt, reason: "claude_pool_rate_limited",
+						message: "claude subscription pool retains quota headroom but every account is temporarily rate-limited; retry when the rate window opens instead of cascading to fallback",
+					}
+				}
+				log.Printf("claude pool retention request=%s provider=%s model=%q cause=quota_headroom_exists", trace.ID, providerName, selected.Requested)
+				break
+			}
+		}
+		if providerName == s.cfg.ClaudeUsage.Provider {
+			claudePoolVisited = true
+		}
 		if s.cfg.Definition != nil && !paidStarted && s.cfg.Providers[providerName].Billing == "metered" {
 			if !paidEvidence.allowed(selected) && !paidEvidence.loadAllowed(selected) {
-				lastErr = errors.New("metered fallback suppressed by configured cost policy")
+				var limitErr *upstreamRateLimitError
+				if errors.As(lastErr, &limitErr) {
+					if firstRateLimitErr == nil {
+						firstRateLimitErr = limitErr
+					}
+				} else {
+					lastErr = errors.New("metered fallback suppressed by configured cost policy")
+				}
 				s.recordAttempt(trace, selected, candidate, i, time.Now(), 0, false, "paid_fallback_suppressed")
 				log.Printf("metered fallback suppressed request=%s provider=%s model=%q reason=configured_cost_policy", trace.ID, providerName, selected.Requested)
 				continue
@@ -8180,6 +8262,10 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 					paidEvidence[evidenceKey] = "quota-exhausted"
 					if resp.StatusCode == http.StatusTooManyRequests {
 						lastErr = s.rateLimitResponse(providerName, runtimeProviderName, candidate, resp.Header, nil, !countTokens)
+						var capturedLimit *upstreamRateLimitError
+						if errors.As(lastErr, &capturedLimit) && firstRateLimitErr == nil {
+							firstRateLimitErr = capturedLimit
+						}
 					} else if !countTokens {
 						quotaReason := providerFailureReason(resp.StatusCode, resp.Header, nil)
 						blockKey := s.providerFailureBlockKey(providerName, runtimeProviderName, candidate, resp.Header, quotaReason)
@@ -8259,6 +8345,9 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 			limitErr := s.rateLimitResponse(providerName, runtimeProviderName, candidate, resp.Header, errorBody, !countTokens)
 			responseFailureReason = limitErr.reason
 			lastErr = limitErr
+			if firstRateLimitErr == nil {
+				firstRateLimitErr = limitErr
+			}
 			trace.Skips.noteRetry(limitErr.retryAt)
 			if resp.Header.Get("Retry-After") == "" {
 				resp.Header.Set("Retry-After", limitErr.retryAfter())
@@ -8459,6 +8548,9 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 	}
 	if lastErr != nil {
 		var limitErr *upstreamRateLimitError
+		if !errors.As(lastErr, &limitErr) && firstRateLimitErr != nil {
+			lastErr = firstRateLimitErr
+		}
 		if errors.As(lastErr, &limitErr) {
 			return upstreamResponse{}, trace.Skips.rateLimitError(selected.Requested, limitErr)
 		}
