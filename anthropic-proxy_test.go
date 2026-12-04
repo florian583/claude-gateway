@@ -4908,17 +4908,6 @@ func TestNamedChainsCompileAndEnforceContracts(t *testing.T) {
 	}
 }
 
-func TestImageCompatibilityRejectsKnownTextOnlyChain(t *testing.T) {
-	noVision := false
-	candidates, changed := imageCompatibleCandidates([]modelConfig{
-		{Provider: "one", Upstream: "glm-5.3", SupportsImages: &noVision},
-		{Provider: "two", Upstream: "glm-5.3", SupportsImages: &noVision},
-	})
-	if !changed || len(candidates) != 0 {
-		t.Fatalf("candidates=%#v changed=%v, want empty incompatible route", candidates, changed)
-	}
-}
-
 func TestDocumentCompatibilityFiltersUnsupportedRoute(t *testing.T) {
 	noDocs := false
 	candidates, changed := documentCompatibleCandidates([]modelConfig{

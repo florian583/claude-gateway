@@ -23,6 +23,7 @@ type fileConfig struct {
 	RigModels              map[string]string                `json:"rigModels,omitempty"`
 	BodyLimits             bodyLimitsConfig                 `json:"bodyLimits,omitempty"`
 	AllowNonLoopbackListen bool                             `json:"allowNonLoopbackListen,omitempty"`
+	RemoteClients          *remoteClientsDefinition         `json:"remoteClients,omitempty"`
 	Version                int                              `json:"version"`
 	Listen                 string                           `json:"listen"`
 	AlsoListen             []string                         `json:"alsoListen,omitempty"`
@@ -350,6 +351,19 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 		}
 		seenListeners[addr] = true
 	}
+	if rc := f.RemoteClients; rc != nil {
+		if !filepath.IsAbs(rc.TokenFile) {
+			return config{}, errors.New("remoteClients.tokenFile must be an absolute path")
+		}
+		for _, addr := range rc.Listen {
+			h, p, err := net.SplitHostPort(addr)
+			n, parseErr := strconv.Atoi(p)
+			if err != nil || parseErr != nil || n < 1 || n > 65535 || net.ParseIP(h) == nil || !net.ParseIP(h).IsLoopback() || seenListeners[addr] || addr == f.RigListen {
+				return config{}, errors.New("remoteClients.listen requires unique literal loopback addresses and nonzero ports")
+			}
+			seenListeners[addr] = true
+		}
+	}
 	if f.StateDir == "" {
 		f.StateDir = "./state"
 	}
@@ -380,6 +394,10 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 	}
 	cfg := config{Definition: &f, Listen: f.Listen, Providers: map[string]providerConfig{}, Models: map[string]modelConfig{}, Chains: map[string]routeChain{}}
 	cfg.AlsoListen = append([]string(nil), f.AlsoListen...)
+	if f.RemoteClients != nil {
+		cfg.RemoteTokenFile = f.RemoteClients.TokenFile
+		cfg.RemoteListen = append([]string(nil), f.RemoteClients.Listen...)
+	}
 	cfg.BodyLimits = f.BodyLimits
 	cfg.Normalize = f.Normalize
 	for from, to := range f.Normalize.UnsupportedContentTypes {
@@ -485,7 +503,7 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 		}
 		p.DisplayName = firstNonEmpty(p.DisplayName, id)
 		p.Variant = firstNonEmpty(p.Variant, "generic")
-		allowed := map[string]bool{"generic": true, "claude-subscription": true, "kimi-subscription": true, "ollama-cloud": true, "opencode-go": true, "clinepass": true, "bigmodel": true, "vercel-gateway": true}
+		allowed := map[string]bool{"generic": true, "morph-ultra": true, "claude-subscription": true, "kimi-subscription": true, "ollama-cloud": true, "opencode-go": true, "clinepass": true, "bigmodel": true, "vercel-gateway": true}
 		if !allowed[p.Variant] {
 			return config{}, fmt.Errorf("unknown provider variant %q", p.Variant)
 		}

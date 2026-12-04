@@ -48,6 +48,20 @@ func (s *proxyServer) snapshotAllowedForCandidate(snapshot claudeUsageSnapshot, 
 	if snapshot.Source == "unknown" {
 		return true
 	}
+	five, week := s.candidateQuotaThresholds(snapshot, m)
+	allows := func(w claudeUsageWindow, threshold float64) bool {
+		if w.Utilization < threshold {
+			return true
+		}
+		// A past window is no evidence of exhaustion in the new window.
+		// Allow a normal request to re-evaluate; do not fabricate a new balance.
+		return !w.ResetsAt.IsZero() && snapshot.FetchedAt.Before(w.ResetsAt) && !s.accountNow().Before(w.ResetsAt)
+	}
+	return allows(snapshot.FiveHour, five) && allows(snapshot.SevenDay, week)
+}
+
+// candidateQuotaThresholds applies the stricter of the pool and profile limits.
+func (s *proxyServer) candidateQuotaThresholds(snapshot claudeUsageSnapshot, m modelConfig) (float64, float64) {
 	pool := firstNonEmpty(m.AccountPool, s.cfg.Definition.Providers[s.cfg.ClaudeUsage.Provider].Auth.Pool)
 	p := s.cfg.Definition.AccountPools[pool]
 	profile := s.cfg.Definition.Profiles[snapshot.Profile]
@@ -58,15 +72,7 @@ func (s *proxyServer) snapshotAllowedForCandidate(snapshot claudeUsageSnapshot, 
 	if profile.SevenDayThresholdPct > 0 && profile.SevenDayThresholdPct < week {
 		week = profile.SevenDayThresholdPct
 	}
-	allows := func(w claudeUsageWindow, threshold float64) bool {
-		if w.Utilization < threshold {
-			return true
-		}
-		// A past window is no evidence of exhaustion in the new window.
-		// Allow a normal request to re-evaluate; do not fabricate a new balance.
-		return !w.ResetsAt.IsZero() && snapshot.FetchedAt.Before(w.ResetsAt) && !s.accountNow().Before(w.ResetsAt)
-	}
-	return allows(snapshot.FiveHour, five) && allows(snapshot.SevenDay, week)
+	return five, week
 }
 func (s *proxyServer) expandConfiguredClaudeAttempts(r *http.Request, candidates []modelConfig) []claudeCandidateAttempt {
 	var result []claudeCandidateAttempt
@@ -102,14 +108,9 @@ func (s *proxyServer) expandConfiguredClaudeAttempts(r *http.Request, candidates
 }
 func configuredCompatibleCandidates(candidates []modelConfig, payload map[string]any) []modelConfig {
 	tools, _ := payload["tools"].([]any)
-	types := requestContentTypes(payload)
-	images := types["image"] || types["image_url"] || types["input_image"]
 	result := make([]modelConfig, 0, len(candidates))
 	for _, m := range candidates {
 		if len(tools) > 0 && !m.SupportsTools {
-			continue
-		}
-		if images && (m.SupportsImages == nil || !*m.SupportsImages) {
 			continue
 		}
 		result = append(result, m)
@@ -474,6 +475,9 @@ func (s *proxyServer) monitorProfileCredentials(ctx context.Context) {
 			cancel()
 			if ctx.Err() != nil {
 				return
+			}
+			if errors.Is(e, errClaudeLoggedOut) {
+				continue
 			}
 			raw, ok := claudeOAuthCredentials.Load(profile.CredentialsService)
 			if e != nil || !ok || !raw.(cachedClaudeOAuthCredential).expiresAt.After(time.Now().Add(2*time.Minute)) {

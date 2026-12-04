@@ -414,7 +414,7 @@ func (r *rollupStore) observe(sample metricsSample) {
 		}
 	case "skip":
 		reason := firstNonEmpty(sample.FailureReason, "unknown")
-		bucket.PolicySkips = stringInt64MapAdd(bucket.PolicySkips, map[string]int64{reason: 1})
+		bucket.PolicySkips = stringInt64MapAdd(bucket.PolicySkips, map[string]int64{reason: sample.recordCount()})
 	case "terminal":
 		if sample.Success {
 			bucket.Successes++
