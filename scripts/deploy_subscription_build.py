@@ -50,7 +50,9 @@ def main():
     p.add_argument('--expected-old-source', required=True)
     a = p.parse_args()
     home = Path.home()
-    target = (home/'Projects/claude-gateway/bin/claude-proxy').resolve(strict=True)
+    target = home/'.config/claude-proxy/bin/claude-proxy'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target = target.resolve(strict=True)
     config = home/'.config/claude-proxy/config.json'
     if digest(a.candidate) != a.binary_sha256:
         raise SystemExit('Candidate checksum mismatch')
