@@ -75,6 +75,13 @@ type accountPoolDefinition struct {
 	FiveHourThresholdPct            float64  `json:"fiveHourThresholdPct"`
 	SevenDayThresholdPct            float64  `json:"sevenDayThresholdPct"`
 	StickySeconds                   int      `json:"stickySeconds"`
+	// SaturationReleaseSeconds bounds how long pool-wide rate-limit saturation
+	// holds chains inside the pool before the cascade releases to subscription
+	// fallback: per-minute throttling is transient, but a brownout lasting
+	// longer than this budget loops clients against windows that never open.
+	// Zero applies the default (180); the pool is still always tried first and
+	// the valve closes as soon as any account serves again.
+	SaturationReleaseSeconds int `json:"saturationReleaseSeconds,omitempty"`
 }
 type usageDefinition struct {
 	Mode                string   `json:"mode"`
@@ -144,6 +151,12 @@ type modelDefinition struct {
 	// whose class matches the evaluated task tier.
 	TaskClass        string         `json:"taskClass,omitempty"`
 	RequestOverrides map[string]any `json:"requestOverrides"`
+	// MinMaxTokens raises tiny client output budgets on this leg: models with
+	// always-on reasoning consume small budgets entirely inside their thinking
+	// trace and return empty visible content, so a floor keeps short answers
+	// (titles, classifications) non-empty. Explicit request or override values
+	// at or above the floor pass through unchanged.
+	MinMaxTokens int `json:"minMaxTokens,omitempty"`
 }
 type modelPoolDefinition struct {
 	Models               []string `json:"models"`
@@ -485,6 +498,12 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 		if p.StickySeconds == 0 {
 			p.StickySeconds = 1800
 		}
+		if p.SaturationReleaseSeconds < 0 {
+			return config{}, fmt.Errorf("invalid saturation release for pool %s", id)
+		}
+		if p.SaturationReleaseSeconds == 0 {
+			p.SaturationReleaseSeconds = 180
+		}
 		seen := map[string]bool{}
 		for _, member := range p.Profiles {
 			v, ok := f.Profiles[member]
@@ -715,7 +734,7 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 	for _, id := range sortedKeys(f.Models) {
 		m := f.Models[id]
 		p, ok := f.Providers[m.Provider]
-		if !validID(id) || !ok || strings.TrimSpace(m.Upstream) == "" || m.ContextWindow < 0 {
+		if !validID(id) || !ok || strings.TrimSpace(m.Upstream) == "" || m.ContextWindow < 0 || m.MinMaxTokens < 0 {
 			return config{}, fmt.Errorf("invalid model %s or missing provider/upstream", id)
 		}
 		if e := validateOverrides(m.RequestOverrides); e != nil {
@@ -749,7 +768,7 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 			}
 		}
 		images := m.SupportsImages
-		normalizedModels[id] = modelConfig{Pricing: m.Pricing, ModelID: id, Provider: m.Provider, Upstream: m.Upstream, ResponseAlias: m.ResponseAlias, AccountPool: m.AccountPool, AccountStickySeconds: f.AccountPools[m.AccountPool].StickySeconds, ContextWindow: m.ContextWindow, SupportsImages: &images, SupportsDocuments: m.SupportsDocuments, UnsupportedContentTypes: m.UnsupportedContentTypes, SupportsTools: m.SupportsTools, TaskClass: m.TaskClass, ModelOverrides: m.RequestOverrides}
+		normalizedModels[id] = modelConfig{Pricing: m.Pricing, ModelID: id, Provider: m.Provider, Upstream: m.Upstream, ResponseAlias: m.ResponseAlias, AccountPool: m.AccountPool, AccountStickySeconds: f.AccountPools[m.AccountPool].StickySeconds, ContextWindow: m.ContextWindow, SupportsImages: &images, SupportsDocuments: m.SupportsDocuments, UnsupportedContentTypes: m.UnsupportedContentTypes, SupportsTools: m.SupportsTools, TaskClass: m.TaskClass, ModelOverrides: m.RequestOverrides, MinMaxTokens: m.MinMaxTokens}
 		f.Models[id] = m
 	}
 	for _, id := range sortedKeys(f.ModelPools) {

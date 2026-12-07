@@ -315,3 +315,151 @@ func TestClaudePoolRetentionReleasesOnUpstreamOverload(t *testing.T) {
 		t.Fatalf("status=%d want 200 body=%s", out.Code, out.Body.String())
 	}
 }
+
+func TestClaudePoolRetentionSaturationValveReleases(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		saturatedFor time.Duration
+		wantFlash    int32
+		wantStatus   int
+	}{
+		{"fresh saturation still holds", 5 * time.Second, 0, http.StatusTooManyRequests},
+		{"sustained saturation releases the cascade", 200 * time.Second, 1, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var claude, flash atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/flash" {
+					flash.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					io.WriteString(w, testMessageResponse)
+					return
+				}
+				claude.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				io.WriteString(w, `{"error":{"type":"rate_limit_error","message":"per-minute throttle"}}`)
+			}))
+			defer upstream.Close()
+			f := testClaudeConfig(t)
+			p := f.Providers["endpoint"]
+			p.Usage = usageDefinition{Mode: "api", PollIntervalSeconds: 60}
+			f.Providers["endpoint"] = p
+			f.Providers["flash"] = providerDefinition{Protocol: "anthropic", BaseURL: "https://example.invalid", MessagesPath: "/flash", Billing: "subscription", Auth: authDefinition{Type: "env", Name: "RETENTION_TEST_KEY"}}
+			m := f.Models["model"]
+			m.Provider = "flash"
+			m.Upstream = "glm-5.3-flash"
+			f.Models["flash"] = m
+			f.Chains["main"] = chainDefinition{Steps: []chainStep{{Model: "model"}, {Model: "flash"}}}
+			t.Setenv("RETENTION_TEST_KEY", "test-only-token")
+			cfg := compileFixture(t, f)
+			for id, provider := range cfg.Providers {
+				provider.BaseURL = upstream.URL
+				cfg.Providers[id] = provider
+			}
+			seedTestCredentials(t, cfg)
+			s := testProxy(t, cfg)
+			s.claudeUse.snapshots = map[string]claudeUsageSnapshot{}
+			for _, name := range []string{"first", "second"} {
+				s.claudeUse.snapshots[name] = claudeUsageSnapshot{Profile: name, Source: "oauth-api", FetchedAt: time.Now(), FiveHour: claudeUsageWindow{Utilization: 10, ResetsAt: time.Now().Add(time.Hour)}}
+			}
+			s.claudePoolSaturatedSince.Store(time.Now().Add(-tc.saturatedFor).Unix())
+			out := sendTestRequest(s, plainTestRequest)
+			if flash.Load() != tc.wantFlash {
+				t.Fatalf("flash calls=%d want %d (claude=%d status=%d body=%s)", flash.Load(), tc.wantFlash, claude.Load(), out.Code, out.Body.String())
+			}
+			if out.Code != tc.wantStatus {
+				t.Fatalf("status=%d want %d body=%s", out.Code, tc.wantStatus, out.Body.String())
+			}
+		})
+	}
+}
+
+func TestClaudePoolSuccessResetsSaturationClock(t *testing.T) {
+	var claude atomic.Int32
+	upstream := countingUpstream(t, &claude, http.StatusOK, testMessageResponse, nil)
+	defer upstream.Close()
+	f := testClaudeConfig(t)
+	p := f.Providers["endpoint"]
+	p.Usage = usageDefinition{Mode: "api", PollIntervalSeconds: 60}
+	f.Providers["endpoint"] = p
+	cfg := compileFixture(t, f)
+	for id, provider := range cfg.Providers {
+		provider.BaseURL = upstream.URL
+		cfg.Providers[id] = provider
+	}
+	seedTestCredentials(t, cfg)
+	s := testProxy(t, cfg)
+	s.claudeUse.snapshots = map[string]claudeUsageSnapshot{
+		"first": {Profile: "first", Source: "oauth-api", FetchedAt: time.Now(), FiveHour: claudeUsageWindow{Utilization: 10, ResetsAt: time.Now().Add(time.Hour)}},
+	}
+	s.claudePoolSaturatedSince.Store(time.Now().Add(-time.Hour).Unix())
+	out := sendTestRequest(s, plainTestRequest)
+	if out.Code != http.StatusOK {
+		t.Fatalf("status=%d want 200 body=%s", out.Code, out.Body.String())
+	}
+	if got := s.claudePoolSaturatedSince.Load(); got != 0 {
+		t.Fatalf("saturation clock=%d want 0 after a pool success", got)
+	}
+}
+
+func TestMinMaxTokensFloorAppliesPerLeg(t *testing.T) {
+	s := &proxyServer{cfg: config{Providers: map[string]providerConfig{
+		"endpoint": {},
+	}}}
+	body := []byte(`{"model":"glm","max_tokens":50,"messages":[{"role":"user","content":"hi"}]}`)
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	readOut := func(out []byte) float64 {
+		var parsed map[string]any
+		if err := json.Unmarshal(out, &parsed); err != nil {
+			t.Fatalf("output not valid json: %v", err)
+		}
+		v, _ := parsed["max_tokens"].(float64)
+		return v
+	}
+
+	t.Run("small budget raised to the floor", func(t *testing.T) {
+		out, err := s.buildAttemptBody(body, payload, modelConfig{Upstream: "glm-5.4", MinMaxTokens: 1024}, "endpoint", "/v1/messages")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := readOut(out); got != 1024 {
+			t.Fatalf("max_tokens=%v want 1024", got)
+		}
+	})
+	t.Run("larger budget passes through", func(t *testing.T) {
+		large := []byte(`{"model":"glm","max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`)
+		var lp map[string]any
+		if err := json.Unmarshal(large, &lp); err != nil {
+			t.Fatal(err)
+		}
+		out, err := s.buildAttemptBody(large, lp, modelConfig{Upstream: "glm-5.4", MinMaxTokens: 1024}, "endpoint", "/v1/messages")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := readOut(out); got != 4096 {
+			t.Fatalf("max_tokens=%v want 4096 untouched", got)
+		}
+	})
+	t.Run("no floor configured leaves budget untouched", func(t *testing.T) {
+		out, err := s.buildAttemptBody(body, payload, modelConfig{Upstream: "glm-5.4"}, "endpoint", "/v1/messages")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := readOut(out); got != 50 {
+			t.Fatalf("max_tokens=%v want 50 untouched", got)
+		}
+	})
+	t.Run("count_tokens path exempt", func(t *testing.T) {
+		out, err := s.buildAttemptBody(body, payload, modelConfig{Upstream: "glm-5.4", MinMaxTokens: 1024}, "endpoint", "/v1/messages/count_tokens")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := readOut(out); got != 50 {
+			t.Fatalf("max_tokens=%v want 50 on count_tokens", got)
+		}
+	})
+}
