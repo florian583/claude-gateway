@@ -147,7 +147,11 @@ type modelConfig struct {
 	UnsupportedContentTypes []string `json:"unsupportedContentTypes,omitempty"`
 	// TaskClass marks the work tier this route serves when the classifier
 	// stage is enabled ("fast"|"balanced"|"deep"); empty means unclassified.
-	TaskClass     string        `json:"taskClass,omitempty"`
+	TaskClass string `json:"taskClass,omitempty"`
+	// MinMaxTokens raises tiny client output budgets on this leg: models with
+	// always-on reasoning consume small budgets inside their thinking trace
+	// and return empty visible content.
+	MinMaxTokens  int           `json:"-"`
 	Fallbacks     []modelConfig `json:"fallbacks"`
 	Alias         string        `json:"alias"`
 	Chain         string        `json:"chain"`
@@ -1151,6 +1155,7 @@ type proxyServer struct {
 	providerState            routingState
 	activeRequests           atomic.Int64
 	draining                 atomic.Bool
+	claudePoolSaturatedSince atomic.Int64
 	cfg                      config
 	providers                map[string]*url.URL
 	clients                  map[string]*http.Client
@@ -5768,6 +5773,30 @@ func (s *proxyServer) claudePoolTransientCapacity(ctx context.Context, r *http.R
 	return soonest, capacity
 }
 
+// claudePoolSaturationValveOpen reports whether pool-wide rate-limit
+// saturation has held continuously past the pool's release budget. The clock
+// starts at the first saturated retention evaluation and clears the moment
+// any pool account serves a request again, so ordinary per-minute windows
+// never release the cascade while a sustained brownout stops looping clients
+// against windows that never open.
+func (s *proxyServer) claudePoolSaturationValveOpen(candidate modelConfig) bool {
+	if s.cfg.Definition == nil {
+		return false
+	}
+	pool := firstNonEmpty(candidate.AccountPool, s.cfg.Definition.Providers[s.cfg.ClaudeUsage.Provider].Auth.Pool)
+	budget := int64(s.cfg.Definition.AccountPools[pool].SaturationReleaseSeconds)
+	if budget <= 0 {
+		return false
+	}
+	now := time.Now().Unix()
+	since := s.claudePoolSaturatedSince.Load()
+	if since == 0 || since > now {
+		s.claudePoolSaturatedSince.Store(now)
+		return false
+	}
+	return now-since >= budget
+}
+
 func (s *proxyServer) selectClaudeProfile(ctx context.Context, r *http.Request, stickyKey string, reserve bool, candidate modelConfig) (claudeUsageProfile, claudeUsageSnapshot, func(), error) {
 	listener := s.listenerClaudeProfile(r)
 	if !s.cfg.ClaudeUsage.AutoSelectAccounts {
@@ -7049,6 +7078,9 @@ func (s *proxyServer) proxy(w http.ResponseWriter, r *http.Request) {
 		// the breaker forever. This also clears the escalation backoff.
 		s.resetCircuitAfter(runtimeProviderName, selectedModel, upstream.started)
 		s.clearProviderBlockAfter(runtimeProviderName, upstream.started)
+		if strings.HasPrefix(runtimeProviderName, s.cfg.ClaudeUsage.Provider+"@") {
+			s.claudePoolSaturatedSince.Store(0)
+		}
 		if modelKey := s.claudeModelQuotaBlockKey(runtimeProviderName, selectedModel); modelKey != "" {
 			s.clearFableQuotaAfter(modelKey, upstream.started)
 		}
@@ -7739,16 +7771,25 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 		// non-rate-limit failure evidence releases the cascade.
 		if s.cfg.Definition != nil && claudePoolVisited && anthropicFailureClass == "" && providerName != s.cfg.ClaudeUsage.Provider {
 			if retryAt, ok := s.claudePoolTransientCapacity(ctx, r, selected); ok {
-				if firstRateLimitErr != nil {
-					lastErr = firstRateLimitErr
+				if s.claudePoolSaturationValveOpen(selected) {
+					// Saturation past the pool's release budget: holding longer
+					// only extends the client retry loop, so the cascade proceeds
+					// to subscription fallback. The valve closes by itself — every
+					// request still tries the pool first and the first success
+					// clears the saturation clock.
+					log.Printf("claude pool retention released request=%s provider=%s model=%q cause=saturation_valve_open", trace.ID, providerName, selected.Requested)
 				} else {
-					lastErr = &upstreamRateLimitError{
-						retryAt: retryAt, reason: "claude_pool_rate_limited",
-						message: "claude subscription pool retains quota headroom but every account is temporarily rate-limited; retry when the rate window opens instead of cascading to fallback",
+					if firstRateLimitErr != nil {
+						lastErr = firstRateLimitErr
+					} else {
+						lastErr = &upstreamRateLimitError{
+							retryAt: retryAt, reason: "claude_pool_rate_limited",
+							message: "claude subscription pool retains quota headroom but every account is temporarily rate-limited; retry when the rate window opens instead of cascading to fallback",
+						}
 					}
+					log.Printf("claude pool retention request=%s provider=%s model=%q cause=quota_headroom_exists", trace.ID, providerName, selected.Requested)
+					break
 				}
-				log.Printf("claude pool retention request=%s provider=%s model=%q cause=quota_headroom_exists", trace.ID, providerName, selected.Requested)
-				break
 			}
 		}
 		if providerName == s.cfg.ClaudeUsage.Provider {
@@ -8944,13 +8985,21 @@ func (s *proxyServer) buildAttemptBody(body []byte, payload map[string]any, cand
 	if countTokens {
 		overrides = nil
 	}
-	if openAIChat || fold || len(overrides) > 0 || sanitizeThinking || sanitizeSonnet || adaptToolHistory {
+	applyTokenFloor := candidate.MinMaxTokens > 0 && !countTokens
+	if openAIChat || fold || len(overrides) > 0 || sanitizeThinking || sanitizeSonnet || adaptToolHistory || applyTokenFloor {
 		var fresh map[string]any
 		if err := json.Unmarshal(body, &fresh); err != nil {
 			return body, nil
 		}
 		if candidate.Upstream != "" {
 			fresh["model"] = candidate.Upstream
+		}
+		if applyTokenFloor {
+			// Reasoning-always-on legs spend small budgets inside their thinking
+			// trace and answer empty; the floor only raises, never lowers.
+			if current, ok := fresh["max_tokens"].(float64); ok && int(current) < candidate.MinMaxTokens {
+				fresh["max_tokens"] = float64(candidate.MinMaxTokens)
+			}
 		}
 		if sanitizeThinking {
 			stripHistoricalThinking(fresh)
