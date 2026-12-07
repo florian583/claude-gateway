@@ -266,3 +266,52 @@ func TestLogCompletionsGateControlsHappyPathSilence(t *testing.T) {
 		}
 	})
 }
+
+func TestClaudePoolRetentionReleasesOnUpstreamOverload(t *testing.T) {
+	var claude, flash atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/flash" {
+			flash.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, testMessageResponse)
+			return
+		}
+		claude.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n")
+	}))
+	defer upstream.Close()
+	f := testClaudeConfig(t)
+	p := f.Providers["endpoint"]
+	p.Usage = usageDefinition{Mode: "api", PollIntervalSeconds: 60}
+	f.Providers["endpoint"] = p
+	f.Providers["flash"] = providerDefinition{Protocol: "anthropic", BaseURL: "https://example.invalid", MessagesPath: "/flash", Billing: "subscription", Auth: authDefinition{Type: "env", Name: "RETENTION_TEST_KEY"}}
+	m := f.Models["model"]
+	m.Provider = "flash"
+	m.Upstream = "glm-5.3-flash"
+	f.Models["flash"] = m
+	f.Chains["main"] = chainDefinition{Steps: []chainStep{{Model: "model"}, {Model: "flash"}}}
+	t.Setenv("RETENTION_TEST_KEY", "test-only-token")
+	cfg := compileFixture(t, f)
+	for id, provider := range cfg.Providers {
+		provider.BaseURL = upstream.URL
+		cfg.Providers[id] = provider
+	}
+	seedTestCredentials(t, cfg)
+	s := testProxy(t, cfg)
+	s.claudeUse.snapshots = map[string]claudeUsageSnapshot{}
+	for _, name := range []string{"first", "second"} {
+		s.claudeUse.snapshots[name] = claudeUsageSnapshot{Profile: name, Source: "oauth-api", FetchedAt: time.Now(), FiveHour: claudeUsageWindow{Utilization: 10, ResetsAt: time.Now().Add(time.Hour)}}
+	}
+	out := sendTestRequest(s, plainTestRequest)
+	// Quota headroom exists, but the pool failures are upstream congestion, not
+	// rate-limit-shaped: holding the chain would retry-loop the client against a
+	// degraded service while healthy subscription capacity idles.
+	if flash.Load() != 1 {
+		t.Fatalf("overload must release the cascade: flash calls=%d want 1 (claude=%d status=%d body=%s)", flash.Load(), claude.Load(), out.Code, out.Body.String())
+	}
+	if out.Code != http.StatusOK {
+		t.Fatalf("status=%d want 200 body=%s", out.Code, out.Body.String())
+	}
+}

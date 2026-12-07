@@ -7733,7 +7733,11 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 		// genuine exhaustion. The client receives the retryable 429 instead and
 		// the next attempt re-enters the pool when a rate window opens. Chains
 		// that never enter the pool (deepseek/haiku lanes) are unaffected.
-		if s.cfg.Definition != nil && claudePoolVisited && providerName != s.cfg.ClaudeUsage.Provider {
+		// Service degradation is different: an overload or stream failure has no
+		// recovery estimate and retrying loops the client against a congested
+		// upstream while healthy subscription capacity idles, so any
+		// non-rate-limit failure evidence releases the cascade.
+		if s.cfg.Definition != nil && claudePoolVisited && anthropicFailureClass == "" && providerName != s.cfg.ClaudeUsage.Provider {
 			if retryAt, ok := s.claudePoolTransientCapacity(ctx, r, selected); ok {
 				if firstRateLimitErr != nil {
 					lastErr = firstRateLimitErr
