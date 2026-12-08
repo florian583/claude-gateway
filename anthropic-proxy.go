@@ -1193,6 +1193,8 @@ type proxyServer struct {
 	claudeRefreshInFlight    map[string]bool
 	claudeRefreshLastAttempt map[string]time.Time
 	claudeRefreshFailures    map[string]int
+	claudeRefreshWait        map[string]chan struct{} // per-credentials-service channel closed when the in-flight refresh finishes
+	claudeRefreshCompletedAt map[string]time.Time     // last successful refresh per credentials service
 	claudeUsageAuthVerified  map[string]time.Time // protected by claudeRefreshMu
 	claudeRefreshRunner      func(context.Context, claudeUsageProfile) error
 	claudeScheduledRunner    func(context.Context) error
@@ -3649,10 +3651,9 @@ func (s *proxyServer) candidateResponseHeaderBudget(providerName string, candida
 	return minDuration(base, providerMaximum)
 }
 
-const (
-	defaultFallbackChainHeaderBudget = 60 * time.Second
-	fallbackRouteReserve             = 25 * time.Second
-)
+var defaultFallbackChainHeaderBudget = 60 * time.Second
+
+const fallbackRouteReserve = 25 * time.Second
 
 func fallbackChainHeaderBudget(body []byte) time.Duration {
 	budget := defaultFallbackChainHeaderBudget
@@ -4901,12 +4902,28 @@ func (s *proxyServer) triggerClaudeOAuthRefreshWithReason(profile claudeUsagePro
 		s.claudeRefreshLastAttempt = map[string]time.Time{}
 	}
 	s.claudeRefreshLastAttempt[key] = time.Now()
+	if s.claudeRefreshWait == nil {
+		s.claudeRefreshWait = map[string]chan struct{}{}
+	}
+	waitCh := make(chan struct{})
+	s.claudeRefreshWait[profile.CredentialsService] = waitCh
 	s.claudeRefreshMu.Unlock()
 
 	go func() {
+		refreshed := false
 		defer func() {
 			s.claudeRefreshMu.Lock()
 			delete(s.claudeRefreshInFlight, key)
+			if s.claudeRefreshWait[profile.CredentialsService] == waitCh {
+				delete(s.claudeRefreshWait, profile.CredentialsService)
+			}
+			if refreshed {
+				if s.claudeRefreshCompletedAt == nil {
+					s.claudeRefreshCompletedAt = map[string]time.Time{}
+				}
+				s.claudeRefreshCompletedAt[profile.CredentialsService] = time.Now()
+			}
+			close(waitCh)
 			s.claudeRefreshMu.Unlock()
 		}()
 		started := time.Now()
@@ -4926,6 +4943,7 @@ func (s *proxyServer) triggerClaudeOAuthRefreshWithReason(profile claudeUsagePro
 			return
 		}
 		clearClaudeProfileOAuthToken(profile)
+		refreshed = true
 		if s.cfg.Definition == nil {
 			if err := s.validateClaudeProfileRefreshOutcome(profile, started); err != nil {
 				if claudeRefreshStateIsCredentialDead(s.claudeCredentialRefreshState(profile)) {
@@ -4941,6 +4959,47 @@ func (s *proxyServer) triggerClaudeOAuthRefreshWithReason(profile claudeUsagePro
 		}
 		log.Printf("Claude OAuth refresh helper profile=%q completed", profile.Name)
 	}()
+}
+
+// claudeRefreshWaitTimeout bounds how long a request waits for an in-flight
+// OAuth refresh before resolving credentials on its own.
+var claudeRefreshWaitTimeout = 10 * time.Second
+
+// waitForClaudeRefresh reports whether a credential refresh was in flight for
+// the profile's credentials service; it blocks until the refresh finishes, the
+// context ends, or the wait times out. Requests that arrive while a refresh is
+// rotating the token must not read the soon-to-be-revoked cached credential.
+func (s *proxyServer) waitForClaudeRefresh(ctx context.Context, profile claudeUsageProfile) bool {
+	if profile.CredentialsService == "" {
+		return false
+	}
+	s.claudeRefreshMu.Lock()
+	ch := s.claudeRefreshWait[profile.CredentialsService]
+	s.claudeRefreshMu.Unlock()
+	if ch == nil {
+		return false
+	}
+	timer := time.NewTimer(claudeRefreshWaitTimeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
+}
+
+// claudeRefreshActiveOrSince reports whether a refresh is currently in flight
+// for the profile's credentials service or completed after since.
+func (s *proxyServer) claudeRefreshActiveOrSince(profile claudeUsageProfile, since time.Time) bool {
+	if profile.CredentialsService == "" {
+		return false
+	}
+	s.claudeRefreshMu.Lock()
+	defer s.claudeRefreshMu.Unlock()
+	return s.claudeRefreshWait[profile.CredentialsService] != nil || s.claudeRefreshCompletedAt[profile.CredentialsService].After(since)
 }
 
 const (
@@ -5234,6 +5293,7 @@ func (s *proxyServer) listenerClaudeProfile(r *http.Request) claudeUsageProfile 
 
 func (s *proxyServer) claudeOAuthBearer(ctx context.Context, r *http.Request) (string, error) {
 	if profile, ok := selectedClaudeProfile(r); ok {
+		s.waitForClaudeRefresh(ctx, profile)
 		token, err := resolveClaudeProfileOAuthToken(ctx, profile)
 		if err != nil {
 			return "", fmt.Errorf("Claude subscription auth: %w", err)
@@ -5244,6 +5304,7 @@ func (s *proxyServer) claudeOAuthBearer(ctx context.Context, r *http.Request) (s
 		return auth, nil
 	}
 	profile := s.claudeProfileForRequest(r)
+	s.waitForClaudeRefresh(ctx, profile)
 	token, err := resolveClaudeProfileOAuthToken(ctx, profile)
 	if err != nil {
 		return "", fmt.Errorf("Claude subscription auth: %w", err)
@@ -7148,9 +7209,14 @@ func (s *proxyServer) tryUpstreamCountTokens(w http.ResponseWriter, r *http.Requ
 			countRequest = withSelectedClaudeProfile(countRequest, profile)
 		}
 	}
+	countBody, err := s.buildAttemptBody(body, payload, selected, providerName, r.URL.Path)
+	if err != nil {
+		log.Printf("count_tokens upstream body build failed model=%q error=%v; using local estimate", selected.Requested, err)
+		return false
+	}
 	// Counting is a capability probe, never an inference fallback cascade.
 	started := time.Now()
-	resp, err := s.doUpstreamWithHeaderBudgetLimit(countCtx, countRequest, body, selected, 5*time.Second)
+	resp, err := s.doUpstreamWithHeaderBudgetLimit(countCtx, countRequest, countBody, selected, 5*time.Second)
 	if err != nil {
 		log.Printf("count_tokens upstream failed model=%q error=%v; using local estimate", selected.Requested, err)
 		return false
@@ -7728,10 +7794,17 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 	// (WiFi flap, DNS, conn reset), never account-specific. Iterating other
 	// accounts on a blip only re-pins the lease to whoever answers.
 	skipProfilesForUpstream := ""
+	// A stalled Anthropic host may absorb one alternate-account retry (a
+	// transient blip is indistinguishable on the first chain-deadline), but
+	// the second proves the upstream itself is wedged: remaining accounts on
+	// the same host only burn chain budget the fallback could use.
+	upstreamChainDeadlineFailures := map[string]int{}
+	authRefreshRetried := map[int]bool{}
 	emptyRigRetries := 0
 	rigRequest, _ := r.Context().Value(rigEndpointContextKey{}).(bool)
 	allowEmptyEndTurn := rigRequest && lastUserTurnHasToolResult(payload)
-	for i, accountAttempt := range attempts {
+	for i := 0; i < len(attempts); i++ {
+		accountAttempt := attempts[i]
 		if accountAttempt.profile.Name != "" && skipProfilesForUpstream != "" && accountAttempt.model.Upstream == skipProfilesForUpstream {
 			continue
 		}
@@ -7769,7 +7842,7 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 		// recovery estimate and retrying loops the client against a congested
 		// upstream while healthy subscription capacity idles, so any
 		// non-rate-limit failure evidence releases the cascade.
-		if s.cfg.Definition != nil && claudePoolVisited && anthropicFailureClass == "" && providerName != s.cfg.ClaudeUsage.Provider {
+		if s.cfg.Definition != nil && claudePoolVisited && anthropicFailureClass == "" && providerName != s.cfg.ClaudeUsage.Provider && selected.AccountScope != "pinned" {
 			if retryAt, ok := s.claudePoolTransientCapacity(ctx, r, selected); ok {
 				if s.claudePoolSaturationValveOpen(selected) {
 					// Saturation past the pool's release budget: holding longer
@@ -8146,8 +8219,15 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 			s.recordAttempt(trace, selected, candidate, i, attemptStarted, 0, i < len(attempts)-1, failureReason)
 			lastErr = err
 			log.Printf("provider fallback candidate failed request=%s model=%q provider=%s upstream=%q error=%v", trace.ID, candidate.Requested, providerName, candidate.Upstream, err)
-			if accountAttempt.profile.Name != "" && !authFailure && !chainLimited {
-				skipProfilesForUpstream = candidate.Upstream
+			if accountAttempt.profile.Name != "" && !authFailure {
+				if !chainLimited {
+					skipProfilesForUpstream = candidate.Upstream
+				} else {
+					upstreamChainDeadlineFailures[candidate.Upstream]++
+					if upstreamChainDeadlineFailures[candidate.Upstream] >= 2 {
+						skipProfilesForUpstream = candidate.Upstream
+					}
+				}
 			}
 			continue
 		}
@@ -8426,6 +8506,24 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 		}
 		if !countTokens {
 			s.observeProviderHeadersAt(runtimeProviderName, resp.Header, attemptStarted)
+		}
+		// A token resolved milliseconds before a refresh revoked it
+		// earns one replay after the refresh settles; it is not an
+		// auth_exhausted or auth_or_client signal for the account.
+		if providerName == s.cfg.ClaudeUsage.Provider && resp.StatusCode == http.StatusUnauthorized && !authRefreshRetried[i] {
+			profile := s.claudeProfileForRequest(attemptRequest)
+			if s.claudeRefreshActiveOrSince(profile, attemptStarted) {
+				authRefreshRetried[i] = true
+				if resp.Body != nil {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+					_ = resp.Body.Close()
+				}
+				s.waitForClaudeRefresh(ctx, profile)
+				clearClaudeProfileOAuthToken(profile)
+				s.recordAttempt(trace, selected, candidate, i, attemptStarted, http.StatusUnauthorized, true, "auth_refresh_retry")
+				i--
+				continue
+			}
 		}
 		if providerName == s.cfg.ClaudeUsage.Provider &&
 			resp.StatusCode >= http.StatusBadRequest && resp.StatusCode < http.StatusInternalServerError &&

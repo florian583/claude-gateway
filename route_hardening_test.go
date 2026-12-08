@@ -2,12 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -462,4 +467,361 @@ func TestMinMaxTokensFloorAppliesPerLeg(t *testing.T) {
 			t.Fatalf("max_tokens=%v want 50 on count_tokens", got)
 		}
 	})
+}
+
+func TestCountTokensRewritesModelAlias(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var request struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&request)
+		if request.Model != "claude-haiku-5-5" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"type":"error","error":{"type":"not_found_error","message":"unknown model"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"input_tokens":123}`)
+	}))
+	defer upstream.Close()
+	f := testConfig(upstream.URL, "anthropic")
+	m := f.Models["model"]
+	m.Upstream = "claude-haiku-5-5"
+	f.Models["model"] = m
+	f.Aliases["alias-haiku"] = "main"
+	s := testProxy(t, compileFixture(t, f))
+	cacheKey := "endpoint|claude-haiku-5-5"
+	t.Cleanup(func() { countTokensUnsupported.Delete(cacheKey) })
+	countRequest := func() *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		s.handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(`{"model":"alias-haiku","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`)))
+		return w
+	}
+	out := countRequest()
+	if out.Code != http.StatusOK || !strings.Contains(out.Body.String(), `"input_tokens":123`) {
+		t.Fatalf("alias count_tokens status=%d body=%s", out.Code, out.Body.String())
+	}
+	// A poisoned unsupported cache would answer locally instead of upstream.
+	out = countRequest()
+	if calls.Load() != 2 || !strings.Contains(out.Body.String(), `"input_tokens":123`) {
+		t.Fatalf("count_tokens cache poisoned: calls=%d body=%s", calls.Load(), out.Body.String())
+	}
+	if _, ok := countTokensUnsupported.Load(cacheKey); ok {
+		t.Fatal("count_tokens unsupported cache recorded a rewritten request")
+	}
+}
+
+// fakeKeychain installs a `security` shim serving the credential JSON held in a
+// mutable file so tests can rotate an OAuth token mid-flight.
+func fakeKeychain(t *testing.T) (writeToken func(string)) {
+	t.Helper()
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, "token.json")
+	writeToken = func(token string) {
+		body := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":%q,"expiresAt":4102444800000}}`, token)
+		if err := os.WriteFile(tokenPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := "#!/bin/sh\n/bin/cat '" + tokenPath + "'\n"
+	if err := os.WriteFile(filepath.Join(dir, "security"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	return writeToken
+}
+
+func claudeRefreshRaceFixture(t *testing.T, service string) (*proxyServer, claudeUsageProfile, *httptest.Server, *atomic.Int32, *[]string, *sync.Mutex) {
+	t.Helper()
+	var calls atomic.Int32
+	auths := &[]string{}
+	var mu sync.Mutex
+	var server *proxyServer
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/oauth/usage" {
+			io.WriteString(w, `{"five_hour":{"utilization":10},"seven_day":{"utilization":10}}`)
+			return
+		}
+		mu.Lock()
+		*auths = append(*auths, r.Header.Get("Authorization"))
+		mu.Unlock()
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, testMessageResponse)
+	}))
+	t.Cleanup(upstream.Close)
+	profile := testClaudeProfile(t, "primary", service, "oauth-race")
+	server = testProxy(t, config{
+		Providers: map[string]providerConfig{"anthropic": {BaseURL: upstream.URL}},
+		ClaudeUsage: claudeUsageConfig{
+			Provider: "anthropic", AutoSelectAccounts: true,
+			EligibleUpstreams: []string{"claude-fable-5"}, FiveHourThresholdPct: 95, SevenDayThresholdPct: 95,
+			CacheTTLSeconds: 300, StaleTTLSeconds: 1800, RequestTimeoutMS: 1000,
+			AccountProfiles: map[string]claudeUsageProfile{"primary": profile}, AccountPool: []string{"primary"},
+		},
+	})
+	return server, profile, upstream, &calls, auths, &mu
+}
+
+func claudeRaceRequest(server *proxyServer) (upstreamResponse, error) {
+	selected := modelConfig{Provider: "anthropic", Upstream: "claude-fable-5", Requested: "claude-fable-5"}
+	body := []byte(`{"model":"claude-fable-5","messages":[{"role":"user","content":"hello"}]}`)
+	payload := map[string]any{"model": "claude-fable-5", "messages": []any{map[string]any{"role": "user", "content": "hello"}}}
+	request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:48104/v1/messages", bytes.NewReader(body))
+	return server.doWithFallbacks(context.Background(), request, body, payload, selected)
+}
+
+func TestClaudeOAuthRefreshWaitsInsteadOfSendingStaleToken(t *testing.T) {
+	const service = "test-refresh-wait-service"
+	writeToken := fakeKeychain(t)
+	writeToken("sk-ant-oat-old")
+	claudeOAuthCredentials.Store(service, cachedClaudeOAuthCredential{token: "sk-ant-oat-old", fetchedAt: time.Now()})
+	t.Cleanup(func() { claudeOAuthCredentials.Delete(service) })
+
+	server, profile, _, calls, auths, mu := claudeRefreshRaceFixture(t, service)
+	runnerStarted := make(chan struct{})
+	release := make(chan struct{})
+	server.claudeRefreshRunner = func(_ context.Context, _ claudeUsageProfile) error {
+		close(runnerStarted)
+		<-release
+		writeToken("sk-ant-oat-new")
+		return nil
+	}
+	server.triggerClaudeOAuthRefresh(profile)
+	<-runnerStarted
+
+	type outcome struct {
+		resp upstreamResponse
+		err  error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		resp, err := claudeRaceRequest(server)
+		done <- outcome{resp, err}
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if calls.Load() != 0 {
+		t.Fatal("request raced past an in-flight OAuth refresh")
+	}
+	close(release)
+	res := <-done
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	defer res.resp.resp.Body.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	if calls.Load() != 1 || len(*auths) != 1 || (*auths)[0] != "Bearer sk-ant-oat-new" {
+		t.Fatalf("attempt did not wait for rotated credential: auths=%v", *auths)
+	}
+	if blocked, _ := server.providerBlocked("anthropic@primary"); blocked {
+		t.Fatal("profile blocked despite successful refresh wait")
+	}
+}
+
+func TestClaudeOAuthRefreshRaceRetriesOnceWithoutAuthBlock(t *testing.T) {
+	t.Run("401 during refresh retries with rotated token", func(t *testing.T) {
+		const service = "test-refresh-race-service"
+		writeToken := fakeKeychain(t)
+		writeToken("sk-ant-oat-old")
+		claudeOAuthCredentials.Store(service, cachedClaudeOAuthCredential{token: "sk-ant-oat-old", fetchedAt: time.Now()})
+		t.Cleanup(func() { claudeOAuthCredentials.Delete(service) })
+
+		var calls atomic.Int32
+		var mu sync.Mutex
+		var auths []string
+		var server *proxyServer
+		profile := testClaudeProfile(t, "primary", service, "oauth-race-401")
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/oauth/usage" {
+				io.WriteString(w, `{"five_hour":{"utilization":10},"seven_day":{"utilization":10}}`)
+				return
+			}
+			n := calls.Add(1)
+			mu.Lock()
+			auths = append(auths, r.Header.Get("Authorization"))
+			mu.Unlock()
+			if n == 1 {
+				// The upstream revoked the old token because a refresh just ran.
+				server.claudeRefreshRunner = func(_ context.Context, _ claudeUsageProfile) error {
+					writeToken("sk-ant-oat-new")
+					return nil
+				}
+				server.triggerClaudeOAuthRefresh(profile)
+				server.waitForClaudeRefresh(context.Background(), profile)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				io.WriteString(w, `{"type":"error","error":{"type":"authentication_error","message":"token revoked"}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, testMessageResponse)
+		}))
+		defer upstream.Close()
+		server = testProxy(t, config{
+			Providers: map[string]providerConfig{"anthropic": {BaseURL: upstream.URL}},
+			ClaudeUsage: claudeUsageConfig{
+				Provider: "anthropic", AutoSelectAccounts: true,
+				EligibleUpstreams: []string{"claude-fable-5"}, FiveHourThresholdPct: 95, SevenDayThresholdPct: 95,
+				CacheTTLSeconds: 300, StaleTTLSeconds: 1800, RequestTimeoutMS: 1000,
+				AccountProfiles: map[string]claudeUsageProfile{"primary": profile}, AccountPool: []string{"primary"},
+			},
+		})
+
+		response, err := claudeRaceRequest(server)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.resp.Body.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		if calls.Load() != 2 || auths[1] != "Bearer sk-ant-oat-new" {
+			t.Fatalf("refresh race did not retry with rotated credential: calls=%d auths=%v", calls.Load(), auths)
+		}
+		if blocked, _ := server.providerBlocked("anthropic@primary"); blocked {
+			t.Fatal("refresh-race 401 marked the profile auth_exhausted")
+		}
+	})
+
+	t.Run("401 without refresh marks auth_exhausted", func(t *testing.T) {
+		const service = "test-refresh-control-service"
+		writeToken := fakeKeychain(t)
+		writeToken("sk-ant-oat-old")
+		claudeOAuthCredentials.Store(service, cachedClaudeOAuthCredential{token: "sk-ant-oat-old", fetchedAt: time.Now()})
+		t.Cleanup(func() { claudeOAuthCredentials.Delete(service) })
+
+		profile := testClaudeProfile(t, "primary", service, "oauth-control-401")
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/oauth/usage" {
+				io.WriteString(w, `{"five_hour":{"utilization":10},"seven_day":{"utilization":10}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			io.WriteString(w, `{"type":"error","error":{"type":"authentication_error","message":"token revoked"}}`)
+		}))
+		defer upstream.Close()
+		server := testProxy(t, config{
+			Providers: map[string]providerConfig{"anthropic": {BaseURL: upstream.URL}},
+			ClaudeUsage: claudeUsageConfig{
+				Provider: "anthropic", AutoSelectAccounts: true,
+				EligibleUpstreams: []string{"claude-fable-5"}, FiveHourThresholdPct: 95, SevenDayThresholdPct: 95,
+				CacheTTLSeconds: 300, StaleTTLSeconds: 1800, RequestTimeoutMS: 1000,
+				AccountProfiles: map[string]claudeUsageProfile{"primary": profile}, AccountPool: []string{"primary"},
+			},
+		})
+		triggered := make(chan claudeUsageProfile, 1)
+		server.claudeRefreshRunner = func(_ context.Context, p claudeUsageProfile) error {
+			triggered <- p
+			return nil
+		}
+		response, err := claudeRaceRequest(server)
+		if err == nil && response.resp != nil {
+			response.resp.Body.Close()
+		}
+		blocked, state := server.providerBlocked("anthropic@primary")
+		if !blocked || state.Reason != "auth_exhausted" {
+			t.Fatalf("plain 401 did not mark auth_exhausted: blocked=%v state=%+v", blocked, state)
+		}
+		select {
+		case <-triggered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("plain 401 did not trigger a credential refresh")
+		}
+		waitForTestClaudeRefresh(t, server)
+	})
+}
+
+func TestChainDeadlineCapsClaudeUpstreamRetries(t *testing.T) {
+	previous := defaultFallbackChainHeaderBudget
+	defaultFallbackChainHeaderBudget = 4 * time.Second
+	t.Cleanup(func() { defaultFallbackChainHeaderBudget = previous })
+
+	var claude, backup atomic.Int32
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/backup" {
+			backup.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, testMessageResponse)
+			return
+		}
+		claude.Add(1)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(func() { close(release); upstream.Close() })
+	f := testClaudeConfig(t)
+	for _, id := range []string{"third", "fourth"} {
+		f.Profiles[id] = profileDefinition{Command: []string{"claude"}, ConfigDir: filepath.Join(t.TempDir(), id)}
+	}
+	f.AccountPools["shared"] = accountPoolDefinition{Profiles: []string{"first", "second", "third", "fourth"}, StickySeconds: 90}
+	f.Providers["backup"] = providerDefinition{Protocol: "anthropic", BaseURL: upstream.URL, MessagesPath: "/backup", Billing: "local", Auth: authDefinition{Type: "none"}}
+	m := f.Models["model"]
+	m.Provider, m.Upstream = "backup", "backup-model"
+	f.Models["backup"] = m
+	f.Chains["main"] = chainDefinition{Steps: []chainStep{{Model: "model"}, {Model: "backup"}}}
+	cfg := compileFixture(t, f)
+	p := cfg.Providers["endpoint"]
+	p.BaseURL = upstream.URL
+	cfg.Providers["endpoint"] = p
+	seedTestCredentials(t, cfg)
+	s := testProxy(t, cfg)
+	out := sendTestRequest(s, `{"model":"test","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`)
+	if out.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", out.Code, out.Body.String())
+	}
+	if claude.Load() != 2 || backup.Load() != 1 {
+		t.Fatalf("chain_deadline burned pool accounts: claude=%d backup=%d want 2/1", claude.Load(), backup.Load())
+	}
+}
+
+func TestPinnedChainNotDeadlockedByPoolRetentionGate(t *testing.T) {
+	var claude, backup atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/backup" {
+			backup.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, testMessageResponse)
+			return
+		}
+		claude.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"error":{"type":"rate_limit_error","message":"per-minute throttle"}}`)
+	}))
+	defer upstream.Close()
+	f := testClaudeConfig(t)
+	p := f.Providers["endpoint"]
+	p.Usage = usageDefinition{Mode: "api", PollIntervalSeconds: 60}
+	f.Providers["endpoint"] = p
+	f.Providers["backup"] = providerDefinition{Protocol: "anthropic", BaseURL: upstream.URL, MessagesPath: "/backup", Billing: "local", Auth: authDefinition{Type: "none"}}
+	m := f.Models["model"]
+	m.Provider, m.Upstream = "backup", "glm-5.3-flash"
+	f.Models["glm"] = m
+	f.Chains["main"] = chainDefinition{AccountScope: "pinned", Steps: []chainStep{{Model: "model"}, {Model: "glm"}}}
+	cfg := compileFixture(t, f)
+	for id, provider := range cfg.Providers {
+		provider.BaseURL = upstream.URL
+		cfg.Providers[id] = provider
+	}
+	seedTestCredentials(t, cfg)
+	s := testProxy(t, cfg)
+	s.claudeUse.snapshots = map[string]claudeUsageSnapshot{}
+	for _, name := range []string{"first", "second"} {
+		s.claudeUse.snapshots[name] = claudeUsageSnapshot{Profile: name, Source: "oauth-api", FetchedAt: time.Now(), FiveHour: claudeUsageWindow{Utilization: 10, ResetsAt: time.Now().Add(time.Hour)}}
+	}
+	selected := cfg.Models["test"]
+	selected.Requested = "test"
+	payload := map[string]any{"model": "test", "messages": []any{map[string]any{"role": "user", "content": "hello"}}}
+	s.refreshClaudeAccountLease(routingStickyKey(selected, payload), cfg.ClaudeUsage.AccountProfiles["first"])
+	out := sendTestRequest(s, `{"model":"test","messages":[{"role":"user","content":"hello"}]}`)
+	if out.Code != http.StatusOK || backup.Load() != 1 {
+		t.Fatalf("pinned chain deadlocked on retention gate: status=%d claude=%d backup=%d body=%s", out.Code, claude.Load(), backup.Load(), out.Body.String())
+	}
 }
