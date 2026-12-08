@@ -825,3 +825,110 @@ func TestPinnedChainNotDeadlockedByPoolRetentionGate(t *testing.T) {
 		t.Fatalf("pinned chain deadlocked on retention gate: status=%d claude=%d backup=%d body=%s", out.Code, claude.Load(), backup.Load(), out.Body.String())
 	}
 }
+
+func TestSingleRouteClaudeTransportRetriesOnceOnSameAccount(t *testing.T) {
+	newUpstream := func(t *testing.T, onClaude func(w http.ResponseWriter, r *http.Request), extra map[string]http.HandlerFunc) (*httptest.Server, *atomic.Int32, *[]string, *sync.Mutex) {
+		t.Helper()
+		var calls atomic.Int32
+		var mu sync.Mutex
+		var auths []string
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/oauth/usage" {
+				io.WriteString(w, `{"five_hour":{"utilization":10},"seven_day":{"utilization":10}}`)
+				return
+			}
+			for path, h := range extra {
+				if r.URL.Path == path {
+					h(w, r)
+					return
+				}
+			}
+			calls.Add(1)
+			mu.Lock()
+			auths = append(auths, r.Header.Get("Authorization"))
+			mu.Unlock()
+			onClaude(w, r)
+		}))
+		t.Cleanup(upstream.Close)
+		return upstream, &calls, &auths, &mu
+	}
+	hijackClose := func(w http.ResponseWriter, _ *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			panic("upstream does not support hijack")
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			panic(err)
+		}
+		conn.Close()
+	}
+	okBody := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, testMessageResponse)
+	}
+	fixture := func(t *testing.T, upstreamURL string, extra map[string]http.HandlerFunc, steps []chainStep) *proxyServer {
+		f := testClaudeConfig(t)
+		if len(extra) > 0 {
+			f.Providers["backup"] = providerDefinition{Protocol: "anthropic", BaseURL: upstreamURL, MessagesPath: "/backup", Billing: "local", Auth: authDefinition{Type: "none"}}
+			m := f.Models["model"]
+			m.Provider, m.Upstream = "backup", "backup-model"
+			f.Models["backup"] = m
+		}
+		f.Chains["main"] = chainDefinition{Steps: steps}
+		cfg := compileFixture(t, f)
+		p := cfg.Providers["endpoint"]
+		p.BaseURL = upstreamURL
+		cfg.Providers["endpoint"] = p
+		seedTestCredentials(t, cfg)
+		return testProxy(t, cfg)
+	}
+
+	t.Run("single-route transport blip recovers on same account", func(t *testing.T) {
+		var n atomic.Int32
+		upstream, calls, auths, mu := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+			if n.Add(1) == 1 {
+				hijackClose(w, r)
+				return
+			}
+			okBody(w, r)
+		}, nil)
+		s := fixture(t, upstream.URL, nil, []chainStep{{Model: "model"}})
+		out := sendTestRequest(s, plainTestRequest)
+		if out.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", out.Code, out.Body.String())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if calls.Load() != 2 || len(*auths) != 2 || (*auths)[0] != (*auths)[1] {
+			t.Fatalf("expected one retry on the same account: calls=%d auths=%v", calls.Load(), *auths)
+		}
+	})
+
+	t.Run("single-route persistent transport failure stops after one retry", func(t *testing.T) {
+		upstream, calls, _, _ := newUpstream(t, hijackClose, nil)
+		s := fixture(t, upstream.URL, nil, []chainStep{{Model: "model"}})
+		out := sendTestRequest(s, plainTestRequest)
+		if out.Code != http.StatusBadGateway {
+			t.Fatalf("status=%d body=%s", out.Code, out.Body.String())
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected exactly one retry, never the second account: calls=%d", calls.Load())
+		}
+	})
+
+	t.Run("multi-route chain does not retry Claude before fallback", func(t *testing.T) {
+		var backup atomic.Int32
+		upstream, calls, _, _ := newUpstream(t, hijackClose, map[string]http.HandlerFunc{
+			"/backup": func(w http.ResponseWriter, r *http.Request) { backup.Add(1); okBody(w, r) },
+		})
+		s := fixture(t, upstream.URL, map[string]http.HandlerFunc{"/backup": okBody}, []chainStep{{Model: "model"}, {Model: "backup"}})
+		out := sendTestRequest(s, plainTestRequest)
+		if out.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", out.Code, out.Body.String())
+		}
+		if calls.Load() != 1 || backup.Load() != 1 {
+			t.Fatalf("fallback chain retried claude before cascading: claude=%d backup=%d", calls.Load(), backup.Load())
+		}
+	})
+}

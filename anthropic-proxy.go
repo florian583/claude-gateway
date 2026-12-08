@@ -7641,6 +7641,17 @@ func (s *proxyServer) expandClaudeAccountAttempts(r *http.Request, candidates []
 	return attempts
 }
 
+func (s *proxyServer) hasLaterDifferentRoute(attempts []claudeCandidateAttempt, index int, providerName, upstream string) bool {
+	for next := index + 1; next < len(attempts); next++ {
+		nextCandidate := attempts[next].model
+		nextProvider := firstNonEmpty(nextCandidate.Provider, s.cfg.DefaultProvider)
+		if nextProvider != providerName || nextCandidate.Upstream != upstream {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body []byte, payload map[string]any, selected modelConfig) (upstreamResponse, error) {
 	r, requestID := ensureProxyRequestID(r)
 	fallbackBody, fallbackPayload := omitUnusedAdvisor(body, payload)
@@ -7800,6 +7811,7 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 	// the same host only burn chain budget the fallback could use.
 	upstreamChainDeadlineFailures := map[string]int{}
 	authRefreshRetried := map[int]bool{}
+	singleLegTransportRetried := false
 	emptyRigRetries := 0
 	rigRequest, _ := r.Context().Value(rigEndpointContextKey{}).(bool)
 	allowEmptyEndTurn := rigRequest && lastUserTurnHasToolResult(payload)
@@ -8221,6 +8233,11 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 			log.Printf("provider fallback candidate failed request=%s model=%q provider=%s upstream=%q error=%v", trace.ID, candidate.Requested, providerName, candidate.Upstream, err)
 			if accountAttempt.profile.Name != "" && !authFailure {
 				if !chainLimited {
+					if !singleLegTransportRetried && headerTimeout == nil && !networkDecision.SuppressProviderPenalty && !anthropicServiceOutage && !s.hasLaterDifferentRoute(attempts, i, providerName, candidate.Upstream) {
+						singleLegTransportRetried = true
+						i--
+						continue
+					}
 					skipProfilesForUpstream = candidate.Upstream
 				} else {
 					upstreamChainDeadlineFailures[candidate.Upstream]++
