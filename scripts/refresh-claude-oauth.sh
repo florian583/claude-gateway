@@ -285,11 +285,14 @@ while IFS= read -r profile_json; do
 		cooldown_path="$STATE_DIR/cooldowns/$key"
 		last_cooldown="$(/bin/cat "$cooldown_path" 2>/dev/null || /usr/bin/printf '0')"
 		previous_expiry="$(previous_field "$profile_status" expiresAt)"
-		if [[ "$last_cooldown" =~ ^[0-9]+$ && "$previous_expiry" == "$expires_at" ]] && ((checked_epoch - last_cooldown < COOLDOWN_SECONDS)); then
+		previous_state="$(previous_field "$profile_status" state)"
+		if [[ "$last_cooldown" =~ ^[0-9]+$ && "$previous_expiry" == "$expires_at" && ! ( "$remaining" -le 0 && ( "$previous_state" == recovered || "$previous_state" == valid ) ) ]] && ((checked_epoch - last_cooldown < COOLDOWN_SECONDS)); then
 			if [[ "$profile_auth_error" -ne 1 && "$access_present" == true && "$remaining" -gt 0 ]]; then
 				write_profile_status "$profile_status" "$name" cooldown "$expires_at" "$remaining" "$last_attempt" "$last_success" "" "$checked_at"
 			else
-				write_profile_status "$profile_status" "$name" refresh_failed "$expires_at" "$remaining" "$last_attempt" "$last_success" "$(previous_field "$profile_status" error)" "$checked_at"
+				cooldown_error="$(previous_field "$profile_status" error)"
+				[[ -n "$cooldown_error" ]] || cooldown_error=cooldown
+				write_profile_status "$profile_status" "$name" refresh_failed "$expires_at" "$remaining" "$last_attempt" "$last_success" "$cooldown_error" "$checked_at"
 				had_error=1
 			fi
 		else

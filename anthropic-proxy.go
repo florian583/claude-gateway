@@ -1155,7 +1155,8 @@ type proxyServer struct {
 	providerState            routingState
 	activeRequests           atomic.Int64
 	draining                 atomic.Bool
-	claudePoolSaturatedSince atomic.Int64
+	claudePoolSaturatedMu    sync.Mutex
+	claudePoolSaturatedSince map[string]int64
 	cfg                      config
 	providers                map[string]*url.URL
 	clients                  map[string]*http.Client
@@ -5291,12 +5292,19 @@ func (s *proxyServer) listenerClaudeProfile(r *http.Request) claudeUsageProfile 
 	return s.cfg.ClaudeUsage.ListenerProfiles[requestListenerPort(r)]
 }
 
+func wrapClaudeSubscriptionAuthErr(err error) error {
+	if err == nil || strings.HasPrefix(err.Error(), "Claude subscription auth:") {
+		return err
+	}
+	return fmt.Errorf("Claude subscription auth: %w", err)
+}
+
 func (s *proxyServer) claudeOAuthBearer(ctx context.Context, r *http.Request) (string, error) {
 	if profile, ok := selectedClaudeProfile(r); ok {
 		s.waitForClaudeRefresh(ctx, profile)
 		token, err := resolveClaudeProfileOAuthToken(ctx, profile)
 		if err != nil {
-			return "", fmt.Errorf("Claude subscription auth: %w", err)
+			return "", wrapClaudeSubscriptionAuthErr(err)
 		}
 		return "Bearer " + token, nil
 	}
@@ -5307,7 +5315,7 @@ func (s *proxyServer) claudeOAuthBearer(ctx context.Context, r *http.Request) (s
 	s.waitForClaudeRefresh(ctx, profile)
 	token, err := resolveClaudeProfileOAuthToken(ctx, profile)
 	if err != nil {
-		return "", fmt.Errorf("Claude subscription auth: %w", err)
+		return "", wrapClaudeSubscriptionAuthErr(err)
 	}
 	return "Bearer " + token, nil
 }
@@ -5834,6 +5842,32 @@ func (s *proxyServer) claudePoolTransientCapacity(ctx context.Context, r *http.R
 	return soonest, capacity
 }
 
+// claudeSaturationKey buckets a candidate into the model family the
+// saturation valve tracks independently: a healthy Opus serving requests must
+// not reset the saturation clock of a brownout Sonnet or Haiku family.
+func claudeSaturationKey(candidate modelConfig) string {
+	value := strings.ToLower(firstNonEmpty(candidate.Upstream, candidate.ResponseAlias, candidate.Requested))
+	switch {
+	case strings.Contains(value, "haiku"):
+		return "haiku"
+	case strings.Contains(value, "sonnet"):
+		return "sonnet"
+	case strings.Contains(value, "fable"):
+		return "fable"
+	case strings.Contains(value, "opus-5-5"), strings.Contains(value, "opus-5.5"):
+		return "opus-5-5"
+	case strings.Contains(value, "opus"):
+		return "opus"
+	default:
+		return firstNonEmpty(strings.TrimSuffix(value, "[1m]"), "default")
+	}
+}
+
+func (s *proxyServer) claudePoolSaturationClockKey(candidate modelConfig) string {
+	pool := firstNonEmpty(candidate.AccountPool, s.cfg.Definition.Providers[s.cfg.ClaudeUsage.Provider].Auth.Pool)
+	return pool + "|" + claudeSaturationKey(candidate)
+}
+
 // claudePoolSaturationValveOpen reports whether pool-wide rate-limit
 // saturation has held continuously past the pool's release budget. The clock
 // starts at the first saturated retention evaluation and clears the moment
@@ -5844,18 +5878,36 @@ func (s *proxyServer) claudePoolSaturationValveOpen(candidate modelConfig) bool 
 	if s.cfg.Definition == nil {
 		return false
 	}
-	pool := firstNonEmpty(candidate.AccountPool, s.cfg.Definition.Providers[s.cfg.ClaudeUsage.Provider].Auth.Pool)
-	budget := int64(s.cfg.Definition.AccountPools[pool].SaturationReleaseSeconds)
+	budget := int64(s.cfg.Definition.AccountPools[firstNonEmpty(candidate.AccountPool, s.cfg.Definition.Providers[s.cfg.ClaudeUsage.Provider].Auth.Pool)].SaturationReleaseSeconds)
 	if budget <= 0 {
 		return false
 	}
 	now := time.Now().Unix()
-	since := s.claudePoolSaturatedSince.Load()
+	key := s.claudePoolSaturationClockKey(candidate)
+	s.claudePoolSaturatedMu.Lock()
+	defer s.claudePoolSaturatedMu.Unlock()
+	if s.claudePoolSaturatedSince == nil {
+		s.claudePoolSaturatedSince = map[string]int64{}
+	}
+	since := s.claudePoolSaturatedSince[key]
 	if since == 0 || since > now {
-		s.claudePoolSaturatedSince.Store(now)
+		s.claudePoolSaturatedSince[key] = now
 		return false
 	}
 	return now-since >= budget
+}
+
+// clearClaudePoolSaturation resets the saturation clock for the family a
+// successful pool completion belongs to, leaving other families' brownout
+// clocks running.
+func (s *proxyServer) clearClaudePoolSaturation(candidate modelConfig) {
+	if s.cfg.Definition == nil {
+		return
+	}
+	key := s.claudePoolSaturationClockKey(candidate)
+	s.claudePoolSaturatedMu.Lock()
+	delete(s.claudePoolSaturatedSince, key)
+	s.claudePoolSaturatedMu.Unlock()
 }
 
 func (s *proxyServer) selectClaudeProfile(ctx context.Context, r *http.Request, stickyKey string, reserve bool, candidate modelConfig) (claudeUsageProfile, claudeUsageSnapshot, func(), error) {
@@ -7140,7 +7192,7 @@ func (s *proxyServer) proxy(w http.ResponseWriter, r *http.Request) {
 		s.resetCircuitAfter(runtimeProviderName, selectedModel, upstream.started)
 		s.clearProviderBlockAfter(runtimeProviderName, upstream.started)
 		if strings.HasPrefix(runtimeProviderName, s.cfg.ClaudeUsage.Provider+"@") {
-			s.claudePoolSaturatedSince.Store(0)
+			s.clearClaudePoolSaturation(selectedModel)
 		}
 		if modelKey := s.claudeModelQuotaBlockKey(runtimeProviderName, selectedModel); modelKey != "" {
 			s.clearFableQuotaAfter(modelKey, upstream.started)
@@ -8580,8 +8632,17 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 			}
 			if routeIncompatible {
 				paidEvidence[evidenceKey] = "route-unavailable"
-				if !countTokens {
+				// A deprecated-parameter 400 is request-shaped: every Claude
+				// account behind the identical upstream rejects it the same
+				// way, and tripping the per-account circuit punishes callers
+				// that never send the offending field.
+				claudeSchemaReject := providerName == s.cfg.ClaudeUsage.Provider && accountAttempt.profile.Name != "" &&
+					!advisorResultRejected(errorBody)
+				if !countTokens && !claudeSchemaReject {
 					s.tripCircuit(runtimeProviderName, candidate)
+				}
+				if claudeSchemaReject {
+					skipProfilesForUpstream = candidate.Upstream
 				}
 				s.recordAttempt(trace, selected, candidate, i, attemptStarted, resp.StatusCode, true, "route_incompatible")
 				lastStatus = resp.StatusCode
@@ -8784,7 +8845,7 @@ func (s *proxyServer) doUpstream(ctx context.Context, r *http.Request, body []by
 	if providerName == s.cfg.ClaudeUsage.Provider {
 		auth, err := s.claudeOAuthBearer(ctx, r)
 		if err != nil {
-			return nil, fmt.Errorf("Claude subscription auth: %w", err)
+			return nil, wrapClaudeSubscriptionAuthErr(err)
 		}
 		// Never let a saved Anthropic API key win over subscription OAuth.
 		upstreamReq.Header.Del("x-api-key")

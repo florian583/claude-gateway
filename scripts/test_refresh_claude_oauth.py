@@ -230,6 +230,34 @@ exit "${FIXTURE_EXIT:-0}"
         self.assertEqual(status["error"], "authentication_rejected")
         self.assertEqual(self.calls(), 1)
 
+    def test_expired_after_recovery_bypasses_cooldown(self):
+        # A scheduled refresh succeeds without rotating because seconds remain
+        # (state=recovered); the token then lapses inside COOLDOWN_SECONDS. The
+        # next run must invoke the CLI instead of recording refresh_failed.
+        self.set_credential("synthetic-access", "synthetic-refresh",
+                            int((time.time() + 2) * 1000))
+        self.env["FIXTURE_ROTATE"] = "0"
+        result, status = self.run_helper(scheduled=True)
+        self.assertEqual(status["state"], "recovered")
+        self.assertEqual(self.calls(), 1)
+        time.sleep(3)
+        self.env["FIXTURE_ROTATE"] = "1"
+        result, status = self.run_helper(scheduled=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(status["state"], "refreshed")
+        self.assertEqual(self.calls(), 2)
+
+    def test_expired_after_failure_still_obeys_cooldown(self):
+        self.set_credential("synthetic-access", "synthetic-refresh", 1)
+        self.env.update(FIXTURE_ROTATE="0", FIXTURE_EXIT="1", FIXTURE_OUTPUT="not-json")
+        first, status = self.run_helper()
+        second, status = self.run_helper()
+        self.assertEqual(first.returncode, 1)
+        self.assertEqual(second.returncode, 1)
+        self.assertEqual(self.calls(), 1)
+        self.assertEqual(status["state"], "refresh_failed")
+        self.assertEqual(status["error"], "claude_cli_failed")
+
     def test_string_error_does_not_break_receipt(self):
         self.env.update(FIXTURE_ROTATE="0", FIXTURE_EXIT="1", FIXTURE_OUTPUT=json.dumps({
             "type": "result", "subtype": "error_during_execution", "is_error": True,

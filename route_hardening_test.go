@@ -368,7 +368,9 @@ func TestClaudePoolRetentionSaturationValveReleases(t *testing.T) {
 			for _, name := range []string{"first", "second"} {
 				s.claudeUse.snapshots[name] = claudeUsageSnapshot{Profile: name, Source: "oauth-api", FetchedAt: time.Now(), FiveHour: claudeUsageWindow{Utilization: 10, ResetsAt: time.Now().Add(time.Hour)}}
 			}
-			s.claudePoolSaturatedSince.Store(time.Now().Add(-tc.saturatedFor).Unix())
+			s.claudePoolSaturatedSince = map[string]int64{
+				s.claudePoolSaturationClockKey(cfg.Models["test"]): time.Now().Add(-tc.saturatedFor).Unix(),
+			}
 			out := sendTestRequest(s, plainTestRequest)
 			if flash.Load() != tc.wantFlash {
 				t.Fatalf("flash calls=%d want %d (claude=%d status=%d body=%s)", flash.Load(), tc.wantFlash, claude.Load(), out.Code, out.Body.String())
@@ -398,13 +400,35 @@ func TestClaudePoolSuccessResetsSaturationClock(t *testing.T) {
 	s.claudeUse.snapshots = map[string]claudeUsageSnapshot{
 		"first": {Profile: "first", Source: "oauth-api", FetchedAt: time.Now(), FiveHour: claudeUsageWindow{Utilization: 10, ResetsAt: time.Now().Add(time.Hour)}},
 	}
-	s.claudePoolSaturatedSince.Store(time.Now().Add(-time.Hour).Unix())
+	clockKey := s.claudePoolSaturationClockKey(cfg.Models["test"])
+	s.claudePoolSaturatedSince = map[string]int64{clockKey: time.Now().Add(-time.Hour).Unix()}
 	out := sendTestRequest(s, plainTestRequest)
 	if out.Code != http.StatusOK {
 		t.Fatalf("status=%d want 200 body=%s", out.Code, out.Body.String())
 	}
-	if got := s.claudePoolSaturatedSince.Load(); got != 0 {
-		t.Fatalf("saturation clock=%d want 0 after a pool success", got)
+	if got := s.claudePoolSaturatedSince[clockKey]; got != 0 {
+		t.Fatalf("saturation clock=%d want 0 after a pool success (map=%v seedKey=%q)", got, s.claudePoolSaturatedSince, clockKey)
+	}
+}
+
+func TestClaudePoolSaturationValveIsolatedPerModelFamily(t *testing.T) {
+	cfg := compileFixture(t, testClaudeConfig(t))
+	s := testProxy(t, cfg)
+	sonnet := modelConfig{Provider: "endpoint", Upstream: "claude-sonnet-5-5", Requested: "claude-sonnet-5-5"}
+	opus := modelConfig{Provider: "endpoint", Upstream: "claude-opus-5-5", Requested: "claude-opus-5-5"}
+	s.claudePoolSaturatedSince = map[string]int64{
+		s.claudePoolSaturationClockKey(sonnet): time.Now().Add(-time.Hour).Unix(),
+	}
+	if !s.claudePoolSaturationValveOpen(sonnet) {
+		t.Fatal("sonnet valve must open once saturation exceeds the budget")
+	}
+	s.clearClaudePoolSaturation(opus)
+	if !s.claudePoolSaturationValveOpen(sonnet) {
+		t.Fatal("an opus success cleared the sonnet saturation clock")
+	}
+	s.clearClaudePoolSaturation(sonnet)
+	if s.claudePoolSaturationValveOpen(sonnet) {
+		t.Fatal("a sonnet success did not clear its own saturation clock")
 	}
 }
 
@@ -931,4 +955,48 @@ func TestSingleRouteClaudeTransportRetriesOnceOnSameAccount(t *testing.T) {
 			t.Fatalf("fallback chain retried claude before cascading: claude=%d backup=%d", calls.Load(), backup.Load())
 		}
 	})
+}
+
+func TestRouteIncompatible400SkipsRemainingClaudeAccountsWithoutTrippingCircuit(t *testing.T) {
+	var claude, backup atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/backup" {
+			backup.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, testMessageResponse)
+			return
+		}
+		claude.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"`+"`temperature`"+` is deprecated for this model."}}`)
+	}))
+	defer upstream.Close()
+	f := testClaudeConfig(t)
+	f.Profiles["third"] = profileDefinition{Command: []string{"claude"}, ConfigDir: filepath.Join(t.TempDir(), "third")}
+	f.AccountPools["shared"] = accountPoolDefinition{Profiles: []string{"first", "second", "third"}, StickySeconds: 90}
+	f.Providers["backup"] = providerDefinition{Protocol: "anthropic", BaseURL: upstream.URL, MessagesPath: "/backup", Billing: "local", Auth: authDefinition{Type: "none"}}
+	m := f.Models["model"]
+	m.Provider, m.Upstream = "backup", "backup-model"
+	f.Models["backup"] = m
+	f.Chains["main"] = chainDefinition{Steps: []chainStep{{Model: "model"}, {Model: "backup"}}}
+	cfg := compileFixture(t, f)
+	p := cfg.Providers["endpoint"]
+	p.BaseURL = upstream.URL
+	cfg.Providers["endpoint"] = p
+	seedTestCredentials(t, cfg)
+	s := testProxy(t, cfg)
+	out := sendTestRequest(s, plainTestRequest)
+	if out.Code != http.StatusOK || backup.Load() != 1 {
+		t.Fatalf("status=%d claude=%d backup=%d body=%s", out.Code, claude.Load(), backup.Load(), out.Body.String())
+	}
+	if claude.Load() != 1 {
+		t.Fatalf("route_incompatible iterated %d Claude accounts, want 1", claude.Load())
+	}
+	selected := cfg.Models["test"]
+	for _, name := range []string{"first", "second", "third"} {
+		if s.circuitOpen("endpoint@"+name, selected) {
+			t.Fatalf("route_incompatible tripped the circuit for account %q", name)
+		}
+	}
 }
