@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRigSubscriptionRequestPreservesCallerContract(t *testing.T) {
@@ -156,6 +159,45 @@ func TestRigInvalidSystemFailsWithoutDroppingInstructions(t *testing.T) {
 	payload := map[string]any{"system": []any{map[string]any{"type": "image"}}, "messages": []any{map[string]any{"role": "user", "content": "Hello"}}}
 	if _, err := adaptRigClaudeRequest(payload, http.Header{}); err == nil {
 		t.Fatal("non-text system accepted")
+	}
+}
+
+func TestRigClaudeVersionResolvesFromSymlink(t *testing.T) {
+	previous := rigClaudeBinaryPath
+	t.Cleanup(func() {
+		rigClaudeBinaryPath = previous
+		rigVersionCache.Lock()
+		rigVersionCache.binaryPath, rigVersionCache.version, rigVersionCache.resolvedAt = "", "", time.Time{}
+		rigVersionCache.Unlock()
+	})
+	dir := t.TempDir()
+	target := filepath.Join(dir, "versions", "2.1.999")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "claude")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	rigClaudeBinaryPath = link
+	if got := activeRigClaudeVersion(); got != "2.1.999" {
+		t.Fatalf("expected resolved version 2.1.999, got %s", got)
+	}
+	rigClaudeBinaryPath = filepath.Join(dir, "missing-claude")
+	if got := activeRigClaudeVersion(); got != defaultRigClaudeVersion {
+		t.Fatalf("expected fallback %s, got %s", defaultRigClaudeVersion, got)
+	}
+	nonSemverTarget := filepath.Join(dir, "versions", "latest")
+	if err := os.MkdirAll(nonSemverTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nonSemver := filepath.Join(dir, "claude-latest")
+	if err := os.Symlink(nonSemverTarget, nonSemver); err != nil {
+		t.Fatal(err)
+	}
+	rigClaudeBinaryPath = nonSemver
+	if got := activeRigClaudeVersion(); got != defaultRigClaudeVersion {
+		t.Fatalf("expected fallback %s for non-semver basename, got %s", defaultRigClaudeVersion, got)
 	}
 }
 

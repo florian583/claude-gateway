@@ -7,11 +7,61 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
+	"time"
 	"unicode/utf16"
 )
 
-const rigClaudeVersion = "2.1.341"
+// defaultRigClaudeVersion is the Claude CLI version reported upstream when the
+// locally installed binary's version cannot be resolved.
+const defaultRigClaudeVersion = "2.1.341"
+
+// rigClaudeBinaryPath is the claude binary whose symlink chain yields the
+// active version. A variable (not const) so tests can point it at a temp dir.
+var rigClaudeBinaryPath = ""
+
+var rigVersionRe = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+
+var rigVersionCache struct {
+	sync.Mutex
+	binaryPath string
+	resolvedAt time.Time
+	version    string
+}
+
+// activeRigClaudeVersion resolves the Claude CLI version from the installation
+// layout (~/.local/bin/claude -> ~/.local/share/claude/versions/<semver>),
+// caching the answer for 60 seconds. Falls back to defaultRigClaudeVersion
+// when the path is missing or the resolved basename is not a semver.
+func activeRigClaudeVersion() string {
+	binaryPath := rigClaudeBinaryPath
+	if binaryPath == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return defaultRigClaudeVersion
+		}
+		binaryPath = filepath.Join(home, ".local", "bin", "claude")
+	}
+	rigVersionCache.Lock()
+	defer rigVersionCache.Unlock()
+	if rigVersionCache.binaryPath == binaryPath && time.Since(rigVersionCache.resolvedAt) < 60*time.Second && rigVersionCache.version != "" {
+		return rigVersionCache.version
+	}
+	version := defaultRigClaudeVersion
+	if resolved, err := filepath.EvalSymlinks(binaryPath); err == nil {
+		if base := filepath.Base(resolved); rigVersionRe.MatchString(base) {
+			version = base
+		}
+	}
+	rigVersionCache.binaryPath = binaryPath
+	rigVersionCache.resolvedAt = time.Now()
+	rigVersionCache.version = version
+	return version
+}
+
 const rigClaudeSDKIdentity = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
 
 func rigFirstUserText(payload map[string]any) string {
@@ -72,8 +122,9 @@ func adaptRigClaudeRequest(payload map[string]any, headers http.Header) (bool, e
 			sample[i] = units[index]
 		}
 	}
-	fingerprint := sha256.Sum256([]byte("59cf53e54c78" + string(utf16.Decode(sample)) + rigClaudeVersion))
-	billing := fmt.Sprintf("x-anthropic-billing-header: cc_version=%s.%s; cc_entrypoint=sdk-cli;", rigClaudeVersion, hex.EncodeToString(fingerprint[:])[:3])
+	version := activeRigClaudeVersion()
+	fingerprint := sha256.Sum256([]byte("59cf53e54c78" + string(utf16.Decode(sample)) + version))
+	billing := fmt.Sprintf("x-anthropic-billing-header: cc_version=%s.%s; cc_entrypoint=sdk-cli;", version, hex.EncodeToString(fingerprint[:])[:3])
 	system := []any{map[string]any{"type": "text", "text": billing}, map[string]any{"type": "text", "text": rigClaudeSDKIdentity}}
 	for _, raw := range original {
 		block, ok := raw.(map[string]any)
@@ -129,7 +180,7 @@ func adaptRigClaudeRequest(payload map[string]any, headers http.Header) (bool, e
 	user, _ := json.Marshal(map[string]string{"device_id": hex.EncodeToString(device[:]), "account_uuid": "", "session_id": session})
 	metadata["user_id"] = string(user)
 	payload["metadata"] = metadata
-	headers.Set("User-Agent", "claude-cli/"+rigClaudeVersion+" (external, sdk-cli)")
+	headers.Set("User-Agent", "claude-cli/"+version+" (external, sdk-cli)")
 	headers.Set("X-App", "cli")
 	headers.Set("X-Claude-Code-Session-Id", session)
 	headers.Set("anthropic-version", "2023-06-01")

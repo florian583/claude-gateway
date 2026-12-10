@@ -16,12 +16,15 @@ import (
 	"time"
 )
 
-// writeTestClaudeIdentity seeds a synthetic oauthAccount block the profile's
-// account-key cache reads, so metadata.user_id rewrites can be asserted per
-// account without real credentials.
-func writeTestClaudeIdentity(t *testing.T, dir, accountUUID, orgUUID string) {
+// writeTestClaudeIdentity seeds a synthetic userID + oauthAccount block the
+// profile's identity cache reads, so metadata.user_id rewrites can be asserted
+// per account without real credentials.
+func writeTestClaudeIdentity(t *testing.T, dir, accountUUID, orgUUID, deviceID string) {
 	t.Helper()
-	identity := `{"oauthAccount":{"accountUuid":"` + accountUUID + `","organizationUuid":"` + orgUUID + `"}}`
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	identity := `{"userID":"` + deviceID + `","oauthAccount":{"accountUuid":"` + accountUUID + `","organizationUuid":"` + orgUUID + `"}}`
 	if err := os.WriteFile(filepath.Join(dir, ".claude.json"), []byte(identity), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -29,7 +32,7 @@ func writeTestClaudeIdentity(t *testing.T, dir, accountUUID, orgUUID string) {
 
 func TestClaudeMetadataAccountUUIDRewrittenPerProfile(t *testing.T) {
 	profileDir := t.TempDir()
-	writeTestClaudeIdentity(t, profileDir, "uuid-selected", "org-selected")
+	writeTestClaudeIdentity(t, profileDir, "uuid-selected", "org-selected", "dev-selected")
 	profile := claudeUsageProfile{Name: "first", CachePath: filepath.Join(profileDir, ".claude.json"), CredentialsService: "svc-first"}
 	s := &proxyServer{cfg: config{
 		ClaudeUsage: claudeUsageConfig{Provider: "endpoint"},
@@ -56,8 +59,8 @@ func TestClaudeMetadataAccountUUIDRewrittenPerProfile(t *testing.T) {
 		if err := json.Unmarshal([]byte(rewritten.Metadata.UserID), &identity); err != nil {
 			t.Fatalf("rewritten user_id is not JSON: %s", rewritten.Metadata.UserID)
 		}
-		if identity["account_uuid"] != "uuid-selected" || identity["device_id"] != "dev-1" || identity["session_id"] != "sess-1" {
-			t.Fatalf("account_uuid not rewritten per profile: %v", identity)
+		if identity["account_uuid"] != "uuid-selected" || identity["device_id"] != "dev-selected" || identity["session_id"] != "sess-1" {
+			t.Fatalf("identity not rewritten per profile: %v", identity)
 		}
 		// The shared parsed payload must stay untouched for the next candidate.
 		if payload["metadata"].(map[string]any)["user_id"] != userID {
@@ -106,8 +109,36 @@ func TestClaudeMetadataAccountUUIDRewrittenPerProfile(t *testing.T) {
 		if err := json.Unmarshal(out, &rewritten); err != nil {
 			t.Fatal(err)
 		}
-		if rewritten.Metadata.UserID != "user_deadbeef_account_uuid-selected_session_abc123" {
+		if rewritten.Metadata.UserID != "user_dev-selected_account_uuid-selected_session_abc123" {
 			t.Fatalf("legacy user_id not rewritten: %s", rewritten.Metadata.UserID)
+		}
+	})
+
+	t.Run("device_id preserved when profile has no userID", func(t *testing.T) {
+		nodevDir := t.TempDir()
+		writeTestClaudeIdentity(t, nodevDir, "uuid-nodev", "org-nodev", "")
+		nodev := claudeUsageProfile{Name: "nodev", CachePath: filepath.Join(nodevDir, ".claude.json"), CredentialsService: "svc-nodev"}
+		userID := `{"account_uuid":"uuid-foreign","device_id":"dev-keep","session_id":"sess-1"}`
+		payload := map[string]any{"metadata": map[string]any{"user_id": userID}}
+		raw, _ := json.Marshal(payload)
+		out, err := s.buildAttemptBody(raw, payload, modelConfig{Upstream: "claude-haiku-5-5"}, "endpoint", "/v1/messages", nodev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rewritten struct {
+			Metadata struct {
+				UserID string `json:"user_id"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal(out, &rewritten); err != nil {
+			t.Fatal(err)
+		}
+		var identity map[string]any
+		if err := json.Unmarshal([]byte(rewritten.Metadata.UserID), &identity); err != nil {
+			t.Fatal(err)
+		}
+		if identity["account_uuid"] != "uuid-nodev" || identity["device_id"] != "dev-keep" {
+			t.Fatalf("device_id should be preserved when profile has no userID: %v", identity)
 		}
 	})
 
@@ -233,6 +264,80 @@ func TestNonCLISubscriptionGuardBlocksOnMainAllowsOnRig(t *testing.T) {
 			t.Fatalf("status=%d claude=%d body=%s", out.Code, claude.Load(), out.Body.String())
 		}
 	})
+}
+
+// TestRigMetadataIdentityPerServingProfile proves a :48105 rig request carries
+// the serving profile's own device_id + account_uuid (from its .claude.json)
+// rather than the shared hostname hash adaptRigClaudeRequest writes. The first
+// profile's account 429s so both pool profiles are exercised in one request.
+func TestRigMetadataIdentityPerServingProfile(t *testing.T) {
+	var mu sync.Mutex
+	captured := map[string]string{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/oauth/usage" {
+			io.WriteString(w, `{"five_hour":{"utilization":10},"seven_day":{"utilization":10}}`)
+			return
+		}
+		var body struct {
+			Metadata struct {
+				UserID string `json:"user_id"`
+			} `json:"metadata"`
+		}
+		data, _ := io.ReadAll(r.Body)
+		json.Unmarshal(data, &body)
+		profile := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer sk-ant-oat-test-")
+		mu.Lock()
+		captured[profile] = body.Metadata.UserID
+		mu.Unlock()
+		if profile == "first" {
+			w.WriteHeader(429)
+			io.WriteString(w, `{"error":{"type":"rate_limit_error","message":"quota exceeded"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, testMessageResponse)
+	}))
+	t.Cleanup(upstream.Close)
+	f := testClaudeConfig(t)
+	f.Chains["rig-main"] = chainDefinition{Steps: []chainStep{{Model: "model"}}, RequestTimeoutMS: 5000, FirstContentTimeoutMS: 2000}
+	f.Aliases["rig-test"] = "rig-main"
+	f.RigModels = map[string]string{"rig-test": "rig-test"}
+	f.RigListen = "127.0.0.1:48105"
+	cfg := compileFixture(t, f)
+	for id, identity := range map[string][3]string{
+		"first":  {"uuid-first", "org-first", "dev-first"},
+		"second": {"uuid-second", "org-second", "dev-second"},
+	} {
+		dir := cfg.ClaudeUsage.AccountProfiles[id].CachePath
+		writeTestClaudeIdentity(t, filepath.Dir(dir), identity[0], identity[1], identity[2])
+	}
+	p := cfg.Providers["endpoint"]
+	p.BaseURL = upstream.URL
+	cfg.Providers["endpoint"] = p
+	seedTestCredentials(t, cfg)
+	s := testProxy(t, cfg)
+
+	out := sendTestRequestWithHeaders(s,
+		`{"model":"rig-test","max_tokens":8,"system":"sys","messages":[{"role":"user","content":"hi"}]}`,
+		map[string]string{"User-Agent": "workload-runner"}, true)
+	if out.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", out.Code, out.Body.String())
+	}
+	expect := map[string][2]string{"first": {"uuid-first", "dev-first"}, "second": {"uuid-second", "dev-second"}}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) != 2 {
+		t.Fatalf("expected both profiles attempted, got %v", captured)
+	}
+	for profile, ids := range expect {
+		var identity map[string]any
+		if err := json.Unmarshal([]byte(captured[profile]), &identity); err != nil {
+			t.Fatalf("profile %s upstream user_id not JSON: %q", profile, captured[profile])
+		}
+		if identity["account_uuid"] != ids[0] || identity["device_id"] != ids[1] {
+			t.Fatalf("profile %s sent foreign identity %v", profile, identity)
+		}
+	}
 }
 
 func TestBotGuardrailsConcurrencyAndBudgetCaps(t *testing.T) {
