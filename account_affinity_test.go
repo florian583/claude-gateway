@@ -77,7 +77,7 @@ func TestAccountPinsPersistAndValidatePool(t *testing.T) {
 		t.Fatal("restart lost pin")
 	}
 	other := claudeUsageProfile{Name: "test-fallback", CredentialsService: "other-service"}
-	chosen, _, changed := restarted.chooseClaudeAccountWithPolicy([]availableClaudeAccount{{profile: other}}, key, profile, false, false)
+	chosen, _, changed, _ := restarted.chooseClaudeAccountWithPolicy([]availableClaudeAccount{{profile: other}}, key, profile, false, false, false, modelConfig{})
 	if chosen.profile.Name != other.Name || !changed {
 		t.Fatal("unavailable pinned account did not fail over")
 	}

@@ -82,6 +82,24 @@ type accountPoolDefinition struct {
 	// Zero applies the default (180); the pool is still always tried first and
 	// the valve closes as soon as any account serves again.
 	SaturationReleaseSeconds int `json:"saturationReleaseSeconds,omitempty"`
+	// RequireClaudeCLI refuses locally any request that did not come from the
+	// Claude CLI (or the rig adapter, which rewrites non-CLI callers into the
+	// native CLI envelope). Blocked legs make zero upstream calls and the
+	// cascade proceeds to non-Claude candidates.
+	RequireClaudeCLI bool `json:"requireClaudeCLI,omitempty"`
+	// MaxConcurrentPerProfile caps simultaneous in-flight requests pinned to
+	// one pool account; requests over the cap move to the next eligible
+	// account or fail retryable (concurrency_cap). Zero means uncapped.
+	MaxConcurrentPerProfile int `json:"maxConcurrentPerProfile,omitempty"`
+	// MaxBotConcurrentPerProfile is the same cap scoped to automated bot
+	// traffic (X-Gateway-Workload bot lanes / workload/cron user agents), so
+	// batch work cannot pin an account an interactive session needs.
+	MaxBotConcurrentPerProfile int `json:"maxBotConcurrentPerProfile,omitempty"`
+	// BotMaxFiveHourPct / BotMaxSevenDayPct exclude an account from automated
+	// bot traffic once its utilization crosses the configured ceiling;
+	// interactive traffic is unaffected. Zero disables the guard.
+	BotMaxFiveHourPct float64 `json:"botMaxFiveHourPct,omitempty"`
+	BotMaxSevenDayPct float64 `json:"botMaxSevenDayPct,omitempty"`
 }
 type usageDefinition struct {
 	Mode                string   `json:"mode"`
@@ -497,6 +515,12 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 		p.SevenDayThresholdPct = defaultThreshold(p.SevenDayThresholdPct)
 		if p.StickySeconds == 0 {
 			p.StickySeconds = 1800
+		}
+		if p.MaxConcurrentPerProfile < 0 || p.MaxBotConcurrentPerProfile < 0 {
+			return config{}, fmt.Errorf("invalid concurrency cap for pool %s", id)
+		}
+		if p.BotMaxFiveHourPct < 0 || p.BotMaxFiveHourPct > 100 || p.BotMaxSevenDayPct < 0 || p.BotMaxSevenDayPct > 100 {
+			return config{}, fmt.Errorf("invalid bot utilization limit for pool %s", id)
 		}
 		if p.SaturationReleaseSeconds < 0 {
 			return config{}, fmt.Errorf("invalid saturation release for pool %s", id)

@@ -11,7 +11,7 @@ import (
 	"unicode/utf16"
 )
 
-const rigClaudeVersion = "2.1.307"
+const rigClaudeVersion = "2.1.341"
 const rigClaudeSDKIdentity = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
 
 func rigFirstUserText(payload map[string]any) string {

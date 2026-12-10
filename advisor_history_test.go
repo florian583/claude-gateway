@@ -109,11 +109,11 @@ func TestAdvisorReadersPreferredAfterSelectedAccount(t *testing.T) {
 	if got := names(s.preferAdvisorAccounts(attempts, counts, "first")); got != "first,second,glm" {
 		t.Fatalf("selected account moved: %s", got)
 	}
-	chosen, _, _ := s.chooseClaudeAccountWithPolicy([]availableClaudeAccount{{profile: first}, {profile: second, advisorReplies: 1}}, "", claudeUsageProfile{}, false, false)
+	chosen, _, _, _ := s.chooseClaudeAccountWithPolicy([]availableClaudeAccount{{profile: first}, {profile: second, advisorReplies: 1}}, "", claudeUsageProfile{}, false, false, false, modelConfig{})
 	if chosen.profile.Name != "second" {
 		t.Fatalf("fresh pin ignored advisor replies: %s", chosen.profile.Name)
 	}
-	pinned, _, _ := s.chooseClaudeAccountWithPolicy([]availableClaudeAccount{{profile: first}, {profile: second, advisorReplies: 1}}, "", first, false, false)
+	pinned, _, _, _ := s.chooseClaudeAccountWithPolicy([]availableClaudeAccount{{profile: first}, {profile: second, advisorReplies: 1}}, "", first, false, false, false, modelConfig{})
 	if pinned.profile.Name != "first" {
 		t.Fatalf("live pin overridden: %s", pinned.profile.Name)
 	}
