@@ -36,7 +36,7 @@ func TestAccountPinSlowStorageAndLatestShutdown(t *testing.T) {
 		for i := 0; i < 100; i++ {
 			s.refreshClaudeAccountLease("conversation", backup)
 		}
-		s.chooseClaudeAccountWithPolicy([]availableClaudeAccount{{profile: backup}}, "other", backup, false, false)
+		s.chooseClaudeAccountWithPolicy([]availableClaudeAccount{{profile: backup}}, "other", backup, false, false, false, modelConfig{})
 		close(selected)
 	}()
 	select {

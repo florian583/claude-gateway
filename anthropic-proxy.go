@@ -1176,6 +1176,7 @@ type proxyServer struct {
 	claudePinWriter          *accountPinWriter
 	claudePinsClosed         bool
 	claudeAccountInFlight    map[string]int
+	claudeAccountBotInFlight map[string]int
 	claudeSelectionLogMu     sync.Mutex
 	claudeSelectionLogged    map[string]string
 	routeLoadMu              sync.Mutex
@@ -2006,7 +2007,8 @@ func newProxyServer(cfg config) (*proxyServer, error) {
 		},
 		claudeIdentities:      map[string]claudeIdentityCacheEntry{},
 		claudeAccounts:        map[string]claudeAccountSticky{},
-		claudeAccountInFlight: map[string]int{},
+		claudeAccountInFlight:    map[string]int{},
+		claudeAccountBotInFlight: map[string]int{},
 		routeInFlight:         map[string]int{},
 		providerStates:        map[string]providerRuntimeState{},
 		networkIncident:       sharedNetworkIncidentState{Signals: map[string]time.Time{}},
@@ -5557,6 +5559,72 @@ func (s *proxyServer) claudeProfileAccountKey(profile claudeUsageProfile) string
 	return key
 }
 
+// claudeProfileAccountUUID extracts the bare account UUID from the profile's
+// cached "account:<uuid>[/organization:<org>]" key. "" when the profile's
+// credentials do not identify an account.
+func (s *proxyServer) claudeProfileAccountUUID(profile claudeUsageProfile) string {
+	key := s.claudeProfileAccountKey(profile)
+	if !strings.HasPrefix(key, "account:") {
+		return ""
+	}
+	uuid := strings.TrimPrefix(key, "account:")
+	if i := strings.Index(uuid, "/organization:"); i >= 0 {
+		uuid = uuid[:i]
+	}
+	return uuid
+}
+
+// rewriteClaudeMetadataAccountUUID replaces the account UUID inside
+// metadata.user_id with the UUID of the profile actually serving the request:
+// a foreign account UUID must never leak upstream on a multi-account pool.
+// Both the JSON envelope form ("account_uuid" field) and the legacy
+// "user_<hash>_account_<uuid>_session_<sid>" string are handled. The metadata
+// map is cloned; the caller's payload map is the only map mutated.
+func rewriteClaudeMetadataAccountUUID(payload map[string]any, accountUUID string) bool {
+	metadata, ok := payload["metadata"].(map[string]any)
+	if !ok {
+		return false
+	}
+	userID, ok := metadata["user_id"].(string)
+	if !ok || userID == "" {
+		return false
+	}
+	replaced := ""
+	var identity map[string]any
+	if err := json.Unmarshal([]byte(userID), &identity); err == nil && identity != nil {
+		current, present := identity["account_uuid"]
+		if !present || current == accountUUID {
+			return false
+		}
+		identity["account_uuid"] = accountUUID
+		encoded, err := json.Marshal(identity)
+		if err != nil {
+			return false
+		}
+		replaced = string(encoded)
+	} else if strings.HasPrefix(userID, "user_") && strings.Contains(userID, "_account_") && strings.Contains(userID, "_session_") {
+		accountAt := strings.Index(userID, "_account_") + len("_account_")
+		sessionAt := strings.Index(userID[accountAt:], "_session_")
+		if sessionAt < 0 {
+			return false
+		}
+		sessionAt += accountAt
+		if userID[accountAt:sessionAt] == accountUUID {
+			return false
+		}
+		replaced = userID[:accountAt] + accountUUID + userID[sessionAt:]
+	} else {
+		return false
+	}
+	newMeta := make(map[string]any, len(metadata))
+	for k, v := range metadata {
+		newMeta[k] = v
+	}
+	newMeta["user_id"] = replaced
+	payload["metadata"] = newMeta
+	return true
+}
+
 func (s *proxyServer) claudeSnapshotEligible(snapshot claudeUsageSnapshot) bool {
 	policy := s.cfg.ClaudeUsage
 	return snapshot.FiveHour.Utilization < policy.FiveHourThresholdPct &&
@@ -5618,7 +5686,7 @@ func profileInClaudePool(profile claudeUsageProfile, profiles []claudeUsageProfi
 	return false
 }
 
-func (s *proxyServer) releaseClaudeAccount(profile claudeUsageProfile) {
+func (s *proxyServer) releaseClaudeAccount(profile claudeUsageProfile, bot ...bool) {
 	key := claudeProfileRegistryKey(profile)
 	if key == "" {
 		return
@@ -5629,6 +5697,13 @@ func (s *proxyServer) releaseClaudeAccount(profile claudeUsageProfile) {
 		s.claudeAccountInFlight[key] = current - 1
 	} else {
 		delete(s.claudeAccountInFlight, key)
+	}
+	if len(bot) > 0 && bot[0] {
+		if current := s.claudeAccountBotInFlight[key]; current > 1 {
+			s.claudeAccountBotInFlight[key] = current - 1
+		} else {
+			delete(s.claudeAccountBotInFlight, key)
+		}
 	}
 }
 
@@ -5647,6 +5722,37 @@ func (s *proxyServer) reserveClaudeAccount(profile claudeUsageProfile) func() {
 	return func() {
 		once.Do(func() { s.releaseClaudeAccount(profile) })
 	}
+}
+
+// tryReserveClaudeAccount reserves one in-flight slot on a pool account only
+// while the account sits under its configured concurrency caps (global, and
+// the tighter bot cap for automated traffic). A refused reservation returns
+// false so the caller can cascade instead of pinning a full account.
+func (s *proxyServer) tryReserveClaudeAccount(profile claudeUsageProfile, candidate modelConfig, bot bool) (func(), bool) {
+	key := claudeProfileRegistryKey(profile)
+	if key == "" {
+		return nil, true
+	}
+	s.claudeAccountMu.Lock()
+	defer s.claudeAccountMu.Unlock()
+	if s.claudeAccountInFlight == nil {
+		s.claudeAccountInFlight = map[string]int{}
+	}
+	if s.claudeAccountBotInFlight == nil {
+		s.claudeAccountBotInFlight = map[string]int{}
+	}
+	maxConc, maxBotConc := s.claudePoolConcurrencyCaps(candidate)
+	if (maxConc > 0 && s.claudeAccountInFlight[key] >= maxConc) || (bot && maxBotConc > 0 && s.claudeAccountBotInFlight[key] >= maxBotConc) {
+		return nil, false
+	}
+	s.claudeAccountInFlight[key]++
+	if bot {
+		s.claudeAccountBotInFlight[key]++
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() { s.releaseClaudeAccount(profile, bot) })
+	}, true
 }
 
 func (s *proxyServer) orderClaudeFallbackProfiles(profiles []claudeUsageProfile, selected claudeUsageProfile, headroomFirst ...bool) []claudeUsageProfile {
@@ -5717,14 +5823,107 @@ func (s *proxyServer) orderClaudeFallbackProfiles(profiles []claudeUsageProfile,
 // balancing happens only when a pin actually breaks (blocked or exhausted)
 // or when a fresh conversation picks its first account.
 func (s *proxyServer) chooseClaudeAccount(available []availableClaudeAccount, stickyKey string, stickyProfile claudeUsageProfile, reserve bool, seconds ...int) (availableClaudeAccount, func(), bool) {
-	return s.chooseClaudeAccountWithPolicy(available, stickyKey, stickyProfile, reserve, false, seconds...)
+	chosen, release, changed, _ := s.chooseClaudeAccountWithPolicy(available, stickyKey, stickyProfile, reserve, false, false, modelConfig{}, seconds...)
+	return chosen, release, changed
 }
 
-func (s *proxyServer) chooseClaudeAccountWithPolicy(available []availableClaudeAccount, stickyKey string, stickyProfile claudeUsageProfile, reserve, headroomFirst bool, seconds ...int) (availableClaudeAccount, func(), bool) {
+// claudePoolConcurrencyCaps returns the per-account concurrency ceilings the
+// pool configures: a cap on every request and a tighter cap for automated bot
+// traffic. Zeros mean uncapped.
+func (s *proxyServer) claudePoolConcurrencyCaps(candidate modelConfig) (int, int) {
+	if s.cfg.Definition == nil || !s.claudeSubscriptionCandidate(candidate) {
+		return 0, 0
+	}
+	pool := firstNonEmpty(candidate.AccountPool, s.cfg.Definition.Providers[s.cfg.ClaudeUsage.Provider].Auth.Pool)
+	def := s.cfg.Definition.AccountPools[pool]
+	return def.MaxConcurrentPerProfile, def.MaxBotConcurrentPerProfile
+}
+
+// claudePoolRequiresCLI reports whether the pool refuses non-Claude-CLI
+// callers: only the real CLI user agent or the rig adapter (which rewrites
+// the request into the native CLI envelope) may spend subscription quota.
+func (s *proxyServer) claudePoolRequiresCLI(candidate modelConfig) bool {
+	if s.cfg.Definition == nil || !s.claudeSubscriptionCandidate(candidate) {
+		return false
+	}
+	pool := firstNonEmpty(candidate.AccountPool, s.cfg.Definition.Providers[s.cfg.ClaudeUsage.Provider].Auth.Pool)
+	return s.cfg.Definition.AccountPools[pool].RequireClaudeCLI
+}
+
+func isClaudeCLISubscriptionRequest(r *http.Request, payload map[string]any) bool {
+	if r == nil {
+		return true
+	}
+	// The rig endpoint adapts non-CLI callers into the native Claude CLI
+	// envelope upstream, so its traffic always counts as CLI.
+	if rig, _ := r.Context().Value(rigEndpointContextKey{}).(bool); rig {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.UserAgent())), "claude-cli/") {
+		return true
+	}
+	if rigNativeClaudeEnvelope(payload) {
+		return true
+	}
+	return false
+}
+
+// isAutomatedBotRequest recognizes unattended bot lanes (reviewer/author bots,
+// cron workloads) so pool guardrails can keep their concurrency and budget
+// separate from interactive traffic.
+func isAutomatedBotRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	wl := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Gateway-Workload")))
+	if wl == "reviewer-bot" || wl == "author-bot" || strings.HasPrefix(wl, "cron") || strings.Contains(wl, "bot") {
+		return true
+	}
+	return strings.Contains(strings.ToLower(r.UserAgent()), "workload/cron")
+}
+
+func (s *proxyServer) chooseClaudeAccountWithPolicy(available []availableClaudeAccount, stickyKey string, stickyProfile claudeUsageProfile, reserve, headroomFirst, bot bool, candidate modelConfig, seconds ...int) (availableClaudeAccount, func(), bool, error) {
 	s.claudeAccountMu.Lock()
 	defer s.claudeAccountMu.Unlock()
 	if s.claudeAccountInFlight == nil {
 		s.claudeAccountInFlight = map[string]int{}
+	}
+	if s.claudeAccountBotInFlight == nil {
+		s.claudeAccountBotInFlight = map[string]int{}
+	}
+
+	if reserve {
+		maxConc, maxBotConc := s.claudePoolConcurrencyCaps(candidate)
+		if maxConc > 0 || (bot && maxBotConc > 0) {
+			underCap := func(acc availableClaudeAccount) bool {
+				key := claudeProfileRegistryKey(acc.profile)
+				if maxConc > 0 && s.claudeAccountInFlight[key] >= maxConc {
+					return false
+				}
+				if bot && maxBotConc > 0 && s.claudeAccountBotInFlight[key] >= maxBotConc {
+					return false
+				}
+				return true
+			}
+			eligible := make([]availableClaudeAccount, 0, len(available))
+			for _, acc := range available {
+				if underCap(acc) {
+					eligible = append(eligible, acc)
+				}
+			}
+			if len(eligible) == 0 {
+				// Every eligible account is at its concurrency cap: fail
+				// retryable so the caller cascades or the client retries,
+				// instead of silently pinning an extra stream to a full account.
+				return availableClaudeAccount{}, nil, false, &upstreamRateLimitError{
+					retryAt: time.Now().Add(2 * time.Second), reason: "concurrency_cap",
+					message: "all eligible Claude subscription accounts are at the configured per-account concurrency cap; retry shortly",
+				}
+			}
+			// An over-cap sticky pin simply is not eligible; the fresh-account
+			// ordering below breaks the stickiness onto an under-cap account.
+			available = eligible
+		}
 	}
 
 	stickyRegistryKey := claudeProfileRegistryKey(stickyProfile)
@@ -5787,13 +5986,16 @@ func (s *proxyServer) chooseClaudeAccountWithPolicy(available []availableClaudeA
 		s.rememberClaudeAccountLocked(stickyKey, chosen.profile, ttl)
 	}
 	if !reserve {
-		return chosen, nil, stickyChanged
+		return chosen, nil, stickyChanged, nil
 	}
 	s.claudeAccountInFlight[chosenKey]++
+	if bot {
+		s.claudeAccountBotInFlight[chosenKey]++
+	}
 	var once sync.Once
 	return chosen, func() {
-		once.Do(func() { s.releaseClaudeAccount(chosen.profile) })
-	}, stickyChanged
+		once.Do(func() { s.releaseClaudeAccount(chosen.profile, bot) })
+	}, stickyChanged, nil
 }
 
 // claudePoolTransientCapacity reports whether any pool account still has quota
@@ -5832,6 +6034,9 @@ func (s *proxyServer) claudePoolTransientCapacity(ctx context.Context, r *http.R
 			continue
 		}
 		if s.claudeWorkerReserveReason(snapshot, candidate) != "" {
+			continue
+		}
+		if s.claudeBotReserveReason(snapshot, candidate, r) != "" {
 			continue
 		}
 		capacity = true
@@ -5970,6 +6175,10 @@ func (s *proxyServer) selectClaudeProfile(ctx context.Context, r *http.Request, 
 			failures = append(failures, profile.Name+":"+reason)
 			continue
 		}
+		if reason := s.claudeBotReserveReason(snapshot, candidate, r); reason != "" {
+			failures = append(failures, profile.Name+":"+reason)
+			continue
+		}
 		account := availableClaudeAccount{profile: profile, snapshot: snapshot}
 		if counts := advisorOrganizationsFromRequest(r); len(counts) > 0 {
 			account.advisorReplies = counts[s.claudeProfileOrganization(profile)]
@@ -5977,7 +6186,10 @@ func (s *proxyServer) selectClaudeProfile(ctx context.Context, r *http.Request, 
 		available = append(available, account)
 	}
 	if len(available) > 0 {
-		chosen, release, stickyChanged := s.chooseClaudeAccountWithPolicy(available, stickyKey, stickyProfile, reserve, s.preserveSonnetSubscriptionOrder(candidate), candidate.AccountStickySeconds)
+		chosen, release, stickyChanged, err := s.chooseClaudeAccountWithPolicy(available, stickyKey, stickyProfile, reserve, s.preserveSonnetSubscriptionOrder(candidate), isAutomatedBotRequest(r), candidate, candidate.AccountStickySeconds)
+		if err != nil {
+			return claudeUsageProfile{}, claudeUsageSnapshot{}, nil, err
+		}
 		reason := ""
 		if stickyChanged {
 			for _, failure := range failures {
@@ -6479,6 +6691,9 @@ func (s *proxyServer) claudeSubscriptionAllowed(ctx context.Context, r *http.Req
 			return false, "configured_quota_limit"
 		}
 		if reason := s.claudeWorkerReserveReason(snapshot, candidate); reason != "" {
+			return false, reason
+		}
+		if reason := s.claudeBotReserveReason(snapshot, candidate, r); reason != "" {
 			return false, reason
 		}
 		return true, ""
@@ -7252,6 +7467,9 @@ func (s *proxyServer) tryUpstreamCountTokens(w http.ResponseWriter, r *http.Requ
 	if s.cfg.Providers[providerName].Variant == "opencode-go" {
 		countRequest = withOpenCodeSession(countRequest, payload)
 	}
+	if providerName == s.cfg.ClaudeUsage.Provider && s.claudePoolRequiresCLI(selected) && !isClaudeCLISubscriptionRequest(r, payload) {
+		return false // requireClaudeCLI pool: count locally instead of spending an upstream probe
+	}
 	if providerName == s.cfg.ClaudeUsage.Provider && s.cfg.Definition != nil {
 		if _, chosen := selectedClaudeProfile(countRequest); !chosen {
 			profile, ok := s.countTokensClaudeProfile(countRequest, providerName, selected)
@@ -7261,7 +7479,8 @@ func (s *proxyServer) tryUpstreamCountTokens(w http.ResponseWriter, r *http.Requ
 			countRequest = withSelectedClaudeProfile(countRequest, profile)
 		}
 	}
-	countBody, err := s.buildAttemptBody(body, payload, selected, providerName, r.URL.Path)
+	countProfile, _ := selectedClaudeProfile(countRequest)
+	countBody, err := s.buildAttemptBody(body, payload, selected, providerName, r.URL.Path, countProfile)
 	if err != nil {
 		log.Printf("count_tokens upstream body build failed model=%q error=%v; using local estimate", selected.Requested, err)
 		return false
@@ -7865,6 +8084,11 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 	authRefreshRetried := map[int]bool{}
 	singleLegTransportRetried := false
 	emptyRigRetries := 0
+	// Tracks a Claude leg refused locally by the requireClaudeCLI pool guard:
+	// when every Claude candidate is refused and nothing else served, the
+	// client gets a plain 400 rather than a misleading 502/429.
+	nonCLIGuardBlocked := false
+	claudeLegAttempted := false
 	rigRequest, _ := r.Context().Value(rigEndpointContextKey{}).(bool)
 	allowEmptyEndTurn := rigRequest && lastUserTurnHasToolResult(payload)
 	for i := 0; i < len(attempts); i++ {
@@ -7895,6 +8119,17 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 			candidate.Requested = selected.Requested
 		}
 		providerName := firstNonEmpty(candidate.Provider, s.cfg.DefaultProvider)
+		// The requireClaudeCLI pool guard refuses non-CLI callers entirely
+		// locally: zero upstream calls, zero circuit trips, zero cooldowns, and
+		// claudePoolVisited stays unset so pool retention never pins the cascade
+		// away from a non-Claude fallback for a request the pool refused.
+		if providerName == s.cfg.ClaudeUsage.Provider && s.claudePoolRequiresCLI(candidate) && !isClaudeCLISubscriptionRequest(r, payload) {
+			skipProfilesForUpstream = candidate.Upstream
+			nonCLIGuardBlocked = true
+			s.recordAttempt(trace, selected, candidate, i, time.Now(), 0, i < len(attempts)-1, "non_cli_subscription_blocked")
+			log.Printf("claude pool requireClaudeCLI refused non-CLI request=%s model=%q upstream=%q ua=%q", trace.ID, candidate.Requested, candidate.Upstream, trimForLog(r.UserAgent(), 80))
+			continue
+		}
 		// A chain that started inside the Claude subscription pool must not leave
 		// it while any pool account still has quota headroom: a per-minute rate
 		// limit is transient, the capacity exists, and cascading would burn the
@@ -7931,6 +8166,7 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 		}
 		if providerName == s.cfg.ClaudeUsage.Provider {
 			claudePoolVisited = true
+			claudeLegAttempted = true
 		}
 		if s.cfg.Definition != nil && !paidStarted && s.cfg.Providers[providerName].Billing == "metered" {
 			if !paidEvidence.allowed(selected) && !paidEvidence.loadAllowed(selected) {
@@ -8120,7 +8356,7 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 			candidateBody, candidatePayload = textOnlyBody, textOnlyPayload
 			log.Printf("image fallback request=%s provider=%s upstream=%q images replaced with text notes", trace.ID, providerName, candidate.Upstream)
 		}
-		attemptBody, err := s.buildAttemptBody(candidateBody, candidatePayload, candidate, providerName, r.URL.Path)
+		attemptBody, err := s.buildAttemptBody(candidateBody, candidatePayload, candidate, providerName, r.URL.Path, accountAttempt.profile)
 		transformMS := time.Since(transformStarted).Milliseconds()
 		if err != nil {
 			releaseCircuitProbe(circuitProbe)
@@ -8150,7 +8386,20 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 				releaseAccount = initialReservation.release
 				initialReservation.release = nil
 			default:
-				releaseAccount = s.reserveClaudeAccount(accountAttempt.profile)
+				release, reserved := s.tryReserveClaudeAccount(accountAttempt.profile, candidate, isAutomatedBotRequest(attemptRequest))
+				if !reserved {
+					releaseCircuitProbe(circuitProbe)
+					s.recordAttempt(trace, selected, candidate, i, time.Now(), 0, i < len(attempts)-1, "concurrency_cap")
+					var previousLimit *upstreamRateLimitError
+					if !errors.As(lastErr, &previousLimit) {
+						lastErr = &upstreamRateLimitError{
+							retryAt: time.Now().Add(2 * time.Second), reason: "concurrency_cap",
+							message: "all eligible Claude subscription accounts are at the configured per-account concurrency cap; retry shortly",
+						}
+					}
+					continue
+				}
+				releaseAccount = release
 			}
 		}
 		releaseAttemptAccount := func() {
@@ -8768,6 +9017,9 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 	if overflow != nil {
 		return *overflow, nil
 	}
+	if nonCLIGuardBlocked && !claudeLegAttempted {
+		return upstreamResponse{}, &requestCompatibilityError{message: "non-CLI request refused on Claude subscription pool; use the rig endpoint or a non-Claude model"}
+	}
 	if lastErr != nil {
 		var limitErr *upstreamRateLimitError
 		if !errors.As(lastErr, &limitErr) && firstRateLimitErr != nil {
@@ -9132,9 +9384,21 @@ func (s *proxyServer) normalizeRequest(r *http.Request) ([]byte, map[string]any,
 // marshals once. Only providers that reshape the payload (openai-chat
 // translation, system folding, request overrides) parse a fresh copy, because
 // those mutations must not leak into a later candidate's body.
-func (s *proxyServer) buildAttemptBody(body []byte, payload map[string]any, candidate modelConfig, providerName, requestPath string) ([]byte, error) {
+func (s *proxyServer) buildAttemptBody(body []byte, payload map[string]any, candidate modelConfig, providerName, requestPath string, profiles ...claudeUsageProfile) ([]byte, error) {
 	if payload == nil {
 		return body, nil // empty or non-JSON request: forward as-is
+	}
+	var profile claudeUsageProfile
+	if len(profiles) > 0 {
+		profile = profiles[0]
+	}
+	// A request forwarded on the Claude subscription pool must carry the
+	// serving account's UUID in metadata.user_id, never the UUID of whichever
+	// account the client originally authenticated as.
+	rewriteAccountUUID := providerName == s.cfg.ClaudeUsage.Provider
+	accountUUID := ""
+	if rewriteAccountUUID {
+		accountUUID = s.claudeProfileAccountUUID(profile)
 	}
 	provider := s.cfg.Providers[providerName]
 	history := detectThinkingHistory(payload)
@@ -9188,6 +9452,9 @@ func (s *proxyServer) buildAttemptBody(body []byte, payload map[string]any, cand
 				return nil, err
 			}
 		}
+		if rewriteAccountUUID {
+			rewriteClaudeMetadataAccountUUID(fresh, accountUUID)
+		}
 		if openAIChat {
 			return anthropicToOpenAIRequest(fresh, overrides)
 		}
@@ -9200,7 +9467,17 @@ func (s *proxyServer) buildAttemptBody(body []byte, payload map[string]any, cand
 		return json.Marshal(fresh)
 	}
 	if candidate.Upstream == "" {
-		return body, nil // passthrough: client bytes untouched
+		if !rewriteAccountUUID {
+			return body, nil // passthrough: client bytes untouched
+		}
+		fresh := make(map[string]any, len(payload))
+		for key, value := range payload {
+			fresh[key] = value
+		}
+		if !rewriteClaudeMetadataAccountUUID(fresh, accountUUID) {
+			return body, nil
+		}
+		return json.Marshal(fresh)
 	}
 	// Shallow-copy the parsed top-level object so one candidate's model rewrite
 	// cannot leak into the next fallback attempt.
@@ -9209,6 +9486,9 @@ func (s *proxyServer) buildAttemptBody(body []byte, payload map[string]any, cand
 		fresh[key] = value
 	}
 	fresh["model"] = candidate.Upstream
+	if rewriteAccountUUID {
+		rewriteClaudeMetadataAccountUUID(fresh, accountUUID)
+	}
 	return json.Marshal(fresh)
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/http"
 	"strings"
 	"time"
 )
@@ -25,6 +26,39 @@ func (s *proxyServer) rememberWorkerUsageLocked(snapshot claudeUsageSnapshot) {
 		}
 	}
 	s.claudeUse.workerHistory[snapshot.Profile] = append(kept, snapshot)
+}
+
+// claudeBotReserveReason excludes an account from automated bot traffic once
+// its utilization crosses the pool's bot budget ceilings. Like the worker
+// reserve it is a soft per-account exclusion, never provider exhaustion:
+// interactive traffic keeps the account, and an expired window is not
+// evidence about the new one.
+func (s *proxyServer) claudeBotReserveReason(snapshot claudeUsageSnapshot, m modelConfig, r *http.Request) string {
+	if s.cfg.Definition == nil || !s.claudeSubscriptionCandidate(m) || !isAutomatedBotRequest(r) || snapshot.Source == "unknown" {
+		return ""
+	}
+	pool := firstNonEmpty(m.AccountPool, s.cfg.Definition.Providers[s.cfg.ClaudeUsage.Provider].Auth.Pool)
+	poolDef := s.cfg.Definition.AccountPools[pool]
+	now := s.accountNow()
+	checks := []struct {
+		window claudeUsageWindow
+		limit  float64
+	}{
+		{snapshot.FiveHour, poolDef.BotMaxFiveHourPct},
+		{snapshot.SevenDay, poolDef.BotMaxSevenDayPct},
+	}
+	for _, check := range checks {
+		if check.limit <= 0 {
+			continue
+		}
+		if !check.window.ResetsAt.IsZero() && !now.Before(check.window.ResetsAt) {
+			continue
+		}
+		if check.window.Utilization >= check.limit {
+			return "bot_budget_cap"
+		}
+	}
+	return ""
 }
 
 // This is a soft, model-scoped reserve, never provider exhaustion or outage.
