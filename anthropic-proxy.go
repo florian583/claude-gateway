@@ -1152,67 +1152,67 @@ func (w *rotatingLogWriter) Close() error {
 }
 
 type proxyServer struct {
-	passiveConcurrency       concurrencyTelemetry
-	errorTraceMu             sync.Mutex
-	errorTraceSequence       uint64
-	providerState            routingState
-	activeRequests           atomic.Int64
-	draining                 atomic.Bool
-	claudePoolSaturatedMu    sync.Mutex
-	claudePoolSaturatedSince map[string]int64
-	cfg                      config
-	providers                map[string]*url.URL
-	clients                  map[string]*http.Client
-	claudeProfileClients     map[string]*http.Client
-	transports               []*http.Transport
-	metrics                  *metricsStore
-	ollamaUse                ollamaUsageCache
-	clineUse                 clineUsageCache
-	browserUse               browserUsageCache
-	browserUsagePath         string
-	claudeUse                claudeUsageCache
-	claudeIdentityMu         sync.Mutex
-	claudeIdentities         map[string]claudeIdentityCacheEntry
-	claudeAccountMu          sync.Mutex
-	claudeAccounts           map[string]claudeAccountSticky
-	claudePersistentPins     map[string]persistedAccountPin
-	claudePinWriter          *accountPinWriter
-	claudePinsClosed         bool
+	passiveConcurrency         concurrencyTelemetry
+	errorTraceMu               sync.Mutex
+	errorTraceSequence         uint64
+	providerState              routingState
+	activeRequests             atomic.Int64
+	draining                   atomic.Bool
+	claudePoolSaturatedMu      sync.Mutex
+	claudePoolSaturatedSince   map[string]int64
+	cfg                        config
+	providers                  map[string]*url.URL
+	clients                    map[string]*http.Client
+	claudeProfileClients       map[string]*http.Client
+	transports                 []*http.Transport
+	metrics                    *metricsStore
+	ollamaUse                  ollamaUsageCache
+	clineUse                   clineUsageCache
+	browserUse                 browserUsageCache
+	browserUsagePath           string
+	claudeUse                  claudeUsageCache
+	claudeIdentityMu           sync.Mutex
+	claudeIdentities           map[string]claudeIdentityCacheEntry
+	claudeAccountMu            sync.Mutex
+	claudeAccounts             map[string]claudeAccountSticky
+	claudePersistentPins       map[string]persistedAccountPin
+	claudePinWriter            *accountPinWriter
+	claudePinsClosed           bool
 	claudeAccountInFlight      map[string]int
 	claudeAccountModelInFlight map[string]int
 	claudeAccountBotInFlight   map[string]int
-	claudeSelectionLogMu     sync.Mutex
-	claudeSelectionLogged    map[string]string
-	routeLoadMu              sync.Mutex
-	routeInFlight            map[string]int
-	adaptive                 adaptiveState
-	classifier               classifierState
-	classifierHTTP           *http.Client
-	lastRoutesMu             sync.Mutex
-	lastRoutes               map[string]lastRouteInfo
-	providerStateMu          sync.Mutex
-	providerStates           map[string]providerRuntimeState
-	networkIncident          sharedNetworkIncidentState
-	clockNow                 func() time.Time
-	claudeRefreshMu          sync.Mutex
-	claudeAuthRefreshGate    chan struct{}
-	claudeRefreshInFlight    map[string]bool
-	claudeRefreshLastAttempt map[string]time.Time
-	claudeRefreshFailures    map[string]int
-	claudeRefreshWait        map[string]chan struct{} // per-credentials-service channel closed when the in-flight refresh finishes
-	claudeRefreshCompletedAt map[string]time.Time     // last successful refresh per credentials service
-	claudeUsageAuthVerified  map[string]time.Time     // protected by claudeRefreshMu
-	claudeRefreshRunner      func(context.Context, claudeUsageProfile) error
-	claudeScheduledRunner    func(context.Context) error
-	claudeRefreshStatus      string
-	claudeRefreshSummary     string
-	events                   *eventLog
-	usageHistory             *usageHistoryLog
-	claudePaidFallbackMu     sync.Mutex
-	claudePaidFallback       claudePaidFallbackState
-	kimiOAuth                map[string]*kimiOAuthManager
-	remoteToken              string
-	remoteListenPorts        map[string]bool
+	claudeSelectionLogMu       sync.Mutex
+	claudeSelectionLogged      map[string]string
+	routeLoadMu                sync.Mutex
+	routeInFlight              map[string]int
+	adaptive                   adaptiveState
+	classifier                 classifierState
+	classifierHTTP             *http.Client
+	lastRoutesMu               sync.Mutex
+	lastRoutes                 map[string]lastRouteInfo
+	providerStateMu            sync.Mutex
+	providerStates             map[string]providerRuntimeState
+	networkIncident            sharedNetworkIncidentState
+	clockNow                   func() time.Time
+	claudeRefreshMu            sync.Mutex
+	claudeAuthRefreshGate      chan struct{}
+	claudeRefreshInFlight      map[string]bool
+	claudeRefreshLastAttempt   map[string]time.Time
+	claudeRefreshFailures      map[string]int
+	claudeRefreshWait          map[string]chan struct{} // per-credentials-service channel closed when the in-flight refresh finishes
+	claudeRefreshCompletedAt   map[string]time.Time     // last successful refresh per credentials service
+	claudeUsageAuthVerified    map[string]time.Time     // protected by claudeRefreshMu
+	claudeRefreshRunner        func(context.Context, claudeUsageProfile) error
+	claudeScheduledRunner      func(context.Context) error
+	claudeRefreshStatus        string
+	claudeRefreshSummary       string
+	events                     *eventLog
+	usageHistory               *usageHistoryLog
+	claudePaidFallbackMu       sync.Mutex
+	claudePaidFallback         claudePaidFallbackState
+	kimiOAuth                  map[string]*kimiOAuthManager
+	remoteToken                string
+	remoteListenPorts          map[string]bool
 }
 
 func main() {
@@ -2082,19 +2082,19 @@ func newProxyServer(cfg config) (*proxyServer, error) {
 			snapshots:  map[string]claudeUsageSnapshot{},
 			refreshing: map[string]chan struct{}{},
 		},
-		claudeIdentities:         map[string]claudeIdentityCacheEntry{},
-		claudeAccounts:           map[string]claudeAccountSticky{},
+		claudeIdentities:           map[string]claudeIdentityCacheEntry{},
+		claudeAccounts:             map[string]claudeAccountSticky{},
 		claudeAccountInFlight:      map[string]int{},
 		claudeAccountModelInFlight: map[string]int{},
 		claudeAccountBotInFlight:   map[string]int{},
-		routeInFlight:            map[string]int{},
-		providerStates:           map[string]providerRuntimeState{},
-		networkIncident:          sharedNetworkIncidentState{Signals: map[string]time.Time{}},
-		claudeRefreshInFlight:    map[string]bool{},
-		claudeRefreshStatus:      filepath.Join(refreshDir, "claude-oauth-refresh-status.json"),
-		events:                   newEventLog(filepath.Join(refreshDir, "events.jsonl")),
-		usageHistory:             newUsageHistoryLog(filepath.Join(refreshDir, "usage-history.jsonl")),
-		kimiOAuth:                kimiOAuth,
+		routeInFlight:              map[string]int{},
+		providerStates:             map[string]providerRuntimeState{},
+		networkIncident:            sharedNetworkIncidentState{Signals: map[string]time.Time{}},
+		claudeRefreshInFlight:      map[string]bool{},
+		claudeRefreshStatus:        filepath.Join(refreshDir, "claude-oauth-refresh-status.json"),
+		events:                     newEventLog(filepath.Join(refreshDir, "events.jsonl")),
+		usageHistory:               newUsageHistoryLog(filepath.Join(refreshDir, "usage-history.jsonl")),
+		kimiOAuth:                  kimiOAuth,
 	}
 	if server.metrics != nil {
 		server.metrics.rollup = newRollupStore(filepath.Join(refreshDir, "rollups"))

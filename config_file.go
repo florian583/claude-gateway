@@ -19,31 +19,31 @@ import (
 
 // fileConfig is the JSON schema; config contains compiled routing tables.
 type fileConfig struct {
-	RigListen              string                           `json:"rigListen,omitempty"`
-	RigModels              map[string]string                `json:"rigModels,omitempty"`
-	BodyLimits             bodyLimitsConfig                 `json:"bodyLimits,omitempty"`
-	AllowNonLoopbackListen bool                             `json:"allowNonLoopbackListen,omitempty"`
-	RemoteClients          *remoteClientsDefinition         `json:"remoteClients,omitempty"`
-	Version                int                              `json:"version"`
-	Listen                 string                           `json:"listen"`
-	AlsoListen             []string                         `json:"alsoListen,omitempty"`
-	Normalize              normalizeConfig                  `json:"normalize,omitempty"`
-	AdaptiveRouting        *adaptiveRoutingConfig           `json:"adaptiveRouting,omitempty"`
-	Classifier             *classifierDefinition            `json:"classifier,omitempty"`
-	ProviderQuarantine     *providerQuarantineConfig        `json:"providerQuarantine,omitempty"`
-	StateDir               string                           `json:"stateDir"`
-	ErrorTrace             errorTraceConfig                 `json:"errorTrace,omitempty"`
-	LogCompletions         bool                             `json:"logCompletions,omitempty"`
-	Client                 clientDefinition                 `json:"client"`
-	Profiles               map[string]profileDefinition     `json:"profiles"`
-	AccountPools           map[string]accountPoolDefinition `json:"accountPools"`
-	Providers              map[string]providerDefinition    `json:"providers"`
-	Models                 map[string]modelDefinition       `json:"models"`
-	ModelPools             map[string]modelPoolDefinition   `json:"modelPools"`
-	Chains                 map[string]chainDefinition       `json:"chains"`
-	Aliases                map[string]string                `json:"aliases"`
-	ScopedListeners        []scopedListenerDefinition       `json:"scopedListeners,omitempty"`
-	DenyPaidFallbackForBots bool                            `json:"denyPaidFallbackForBots,omitempty"`
+	RigListen               string                           `json:"rigListen,omitempty"`
+	RigModels               map[string]string                `json:"rigModels,omitempty"`
+	BodyLimits              bodyLimitsConfig                 `json:"bodyLimits,omitempty"`
+	AllowNonLoopbackListen  bool                             `json:"allowNonLoopbackListen,omitempty"`
+	RemoteClients           *remoteClientsDefinition         `json:"remoteClients,omitempty"`
+	Version                 int                              `json:"version"`
+	Listen                  string                           `json:"listen"`
+	AlsoListen              []string                         `json:"alsoListen,omitempty"`
+	Normalize               normalizeConfig                  `json:"normalize,omitempty"`
+	AdaptiveRouting         *adaptiveRoutingConfig           `json:"adaptiveRouting,omitempty"`
+	Classifier              *classifierDefinition            `json:"classifier,omitempty"`
+	ProviderQuarantine      *providerQuarantineConfig        `json:"providerQuarantine,omitempty"`
+	StateDir                string                           `json:"stateDir"`
+	ErrorTrace              errorTraceConfig                 `json:"errorTrace,omitempty"`
+	LogCompletions          bool                             `json:"logCompletions,omitempty"`
+	Client                  clientDefinition                 `json:"client"`
+	Profiles                map[string]profileDefinition     `json:"profiles"`
+	AccountPools            map[string]accountPoolDefinition `json:"accountPools"`
+	Providers               map[string]providerDefinition    `json:"providers"`
+	Models                  map[string]modelDefinition       `json:"models"`
+	ModelPools              map[string]modelPoolDefinition   `json:"modelPools"`
+	Chains                  map[string]chainDefinition       `json:"chains"`
+	Aliases                 map[string]string                `json:"aliases"`
+	ScopedListeners         []scopedListenerDefinition       `json:"scopedListeners,omitempty"`
+	DenyPaidFallbackForBots bool                             `json:"denyPaidFallbackForBots,omitempty"`
 }
 
 // scopedListenerDefinition pins every claude-subscription leg served on a

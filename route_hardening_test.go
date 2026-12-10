@@ -1008,8 +1008,8 @@ func TestRateLimitErrorForwardsAnthropicRatelimitHeaders(t *testing.T) {
 		map[string]string{
 			"Anthropic-Ratelimit-Unified-Status":         "rejected",
 			"Anthropic-Ratelimit-Unified-5h-Utilization": "1.0",
-			"Retry-After":                              "30",
-			"X-Upstream-Internal":                      "secret",
+			"Retry-After":         "30",
+			"X-Upstream-Internal": "secret",
 		})
 	defer upstream.Close()
 	f := testClaudeConfig(t)
