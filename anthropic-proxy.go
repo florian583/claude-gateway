@@ -6789,6 +6789,7 @@ func (s *proxyServer) refreshClaudeUsageProfiles(ctx context.Context, force bool
 		refreshCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		token, err := resolveClaudeProfileOAuthToken(refreshCtx, profile)
 		if errors.Is(err, errClaudeLoggedOut) {
+			s.markProviderBlocked(s.cfg.ClaudeUsage.Provider+"@"+profile.Name, claudeLoggedOutReason, claudeLogoutRecheck)
 			cancel()
 			continue
 		}
