@@ -105,6 +105,10 @@ type accountPoolDefinition struct {
 	// one pool account; requests over the cap move to the next eligible
 	// account or fail retryable (concurrency_cap). Zero means uncapped.
 	MaxConcurrentPerProfile int `json:"maxConcurrentPerProfile,omitempty"`
+	// MaxConcurrentPerModel caps simultaneous in-flight requests per upstream
+	// model on one pool account so parallel Sonnet workflows cannot starve Opus.
+	// Missing models or zero values are uncapped unless MaxConcurrentPerProfile applies.
+	MaxConcurrentPerModel map[string]int `json:"maxConcurrentPerModel,omitempty"`
 	// MaxBotConcurrentPerProfile is the same cap scoped to automated bot
 	// traffic (X-Gateway-Workload bot lanes / workload/cron user agents), so
 	// batch work cannot pin an account an interactive session needs.
@@ -551,6 +555,11 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 		}
 		if p.MaxConcurrentPerProfile < 0 || p.MaxBotConcurrentPerProfile < 0 {
 			return config{}, fmt.Errorf("invalid concurrency cap for pool %s", id)
+		}
+		for model, limit := range p.MaxConcurrentPerModel {
+			if strings.TrimSpace(model) == "" || limit < 0 {
+				return config{}, fmt.Errorf("invalid per-model concurrency cap for pool %s", id)
+			}
 		}
 		if p.BotMaxFiveHourPct < 0 || p.BotMaxFiveHourPct > 100 || p.BotMaxSevenDayPct < 0 || p.BotMaxSevenDayPct > 100 {
 			return config{}, fmt.Errorf("invalid bot utilization limit for pool %s", id)
