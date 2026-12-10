@@ -5993,10 +5993,13 @@ func isAutomatedBotRequest(r *http.Request) bool {
 		return false
 	}
 	wl := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Gateway-Workload")))
+	if wl == "interactive" {
+		return false
+	}
 	if wl == "reviewer-bot" || wl == "author-bot" || strings.HasPrefix(wl, "cron") || strings.Contains(wl, "bot") {
 		return true
 	}
-	return strings.Contains(strings.ToLower(r.UserAgent()), "workload/cron")
+	return wl == "" && strings.Contains(strings.ToLower(r.UserAgent()), "workload/cron")
 }
 
 func (s *proxyServer) chooseClaudeAccountWithPolicy(available []availableClaudeAccount, stickyKey string, stickyProfile claudeUsageProfile, reserve, headroomFirst, bot bool, candidate modelConfig, seconds ...int) (availableClaudeAccount, func(), bool, error) {
@@ -8486,6 +8489,12 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 		transformMS := time.Since(transformStarted).Milliseconds()
 		if err != nil {
 			releaseCircuitProbe(circuitProbe)
+			var compatErr *requestCompatibilityError
+			if errors.As(err, &compatErr) && i < len(attempts)-1 {
+				s.recordAttempt(trace, selected, candidate, i, time.Now(), 0, true, "route_incompatible")
+				lastErr = err
+				continue
+			}
 			return upstreamResponse{}, err
 		}
 		attemptMaximum, reserveForLater := s.remainingAttemptHeaderBudget(trace, attempts, i, providerName)

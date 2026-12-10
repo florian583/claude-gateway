@@ -607,3 +607,97 @@ func TestBotConcurrencyCapEndToEnd(t *testing.T) {
 		t.Fatalf("in-flight counters leaked: %v %v", s.claudeAccountInFlight, s.claudeAccountBotInFlight)
 	}
 }
+
+// Claude Code /loop scheduled tasks inside an interactive session send
+// X-Gateway-Workload: interactive while carrying the workload/cron user agent.
+// The explicit interactive tag wins; the UA heuristic only applies when the
+// workload header is unset.
+func TestInteractiveWorkloadWithCronUserAgentIsNotBot(t *testing.T) {
+	cronUA := "claude-cli/2.1.340 (external, cli, workload/cron)"
+
+	t.Run("unit classification", func(t *testing.T) {
+		interactive := httptest.NewRequest("POST", "/v1/messages", nil)
+		interactive.Header.Set("X-Gateway-Workload", "interactive")
+		interactive.Header.Set("User-Agent", cronUA)
+		if isAutomatedBotRequest(interactive) {
+			t.Fatal("explicit interactive workload classified as bot")
+		}
+		untagged := httptest.NewRequest("POST", "/v1/messages", nil)
+		untagged.Header.Set("User-Agent", cronUA)
+		if !isAutomatedBotRequest(untagged) {
+			t.Fatal("untagged workload/cron user agent no longer classified as bot")
+		}
+	})
+
+	t.Run("interactive cron loop still routes to anthropic over the bot budget cap", func(t *testing.T) {
+		s, claude, backup := botGuardrailHTTPFixture(t, accountPoolDefinition{
+			Profiles: []string{"first", "second"}, StickySeconds: 90, BotMaxFiveHourPct: 50,
+		}, true)
+		seedAllSnapshots(s, 55)
+		out := sendTestRequestWithHeaders(s, plainTestRequest,
+			map[string]string{"X-Gateway-Workload": "interactive", "User-Agent": cronUA}, false)
+		if out.Code != http.StatusOK || claude.Load() != 1 || backup.Load() != 0 {
+			t.Fatalf("interactive status=%d claude=%d backup=%d body=%s", out.Code, claude.Load(), backup.Load(), out.Body.String())
+		}
+		// The same UA without the interactive tag stays a bot and cascades.
+		out = sendTestRequestWithHeaders(s, plainTestRequest, map[string]string{"User-Agent": cronUA}, false)
+		if out.Code != http.StatusOK || backup.Load() != 1 || claude.Load() != 1 {
+			t.Fatalf("bot status=%d claude=%d backup=%d body=%s", out.Code, claude.Load(), backup.Load(), out.Body.String())
+		}
+	})
+}
+
+// An openai-chat candidate that cannot preserve a request fails locally in
+// buildAttemptBody; with later candidates the request falls through instead of
+// returning 400, and zero bytes reach the incompatible provider.
+func TestOpenAICompatErrorFallsThroughToAnthropicCandidate(t *testing.T) {
+	fixture := func(t *testing.T, withAnthropicLeg bool) (*proxyServer, *atomic.Int32, *atomic.Int32) {
+		var openai, anthropic atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/chat/completions":
+				openai.Add(1)
+			case "/anthropic":
+				anthropic.Add(1)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, testMessageResponse)
+		}))
+		t.Cleanup(upstream.Close)
+		f := testConfig(upstream.URL, "openai-chat-completions")
+		steps := []chainStep{{Model: "model"}}
+		if withAnthropicLeg {
+			f.Providers["backup"] = providerDefinition{Protocol: "anthropic", BaseURL: upstream.URL, MessagesPath: "/anthropic", Billing: "local", Auth: authDefinition{Type: "none"}}
+			m := f.Models["model"]
+			m.Provider, m.Upstream, m.SupportsImages = "backup", "backup-model", false
+			f.Models["backup"] = m
+			steps = append(steps, chainStep{Model: "backup"})
+		}
+		f.Chains["main"] = chainDefinition{Steps: steps}
+		cfg := compileFixture(t, f)
+		return testProxy(t, cfg), &openai, &anthropic
+	}
+	body, _ := json.Marshal(imageHistoryPayload())
+
+	t.Run("incompatible openai leg skipped, anthropic leg answers 200", func(t *testing.T) {
+		s, openai, anthropic := fixture(t, true)
+		out := sendTestRequest(s, string(body))
+		if out.Code != http.StatusOK || anthropic.Load() != 1 {
+			t.Fatalf("status=%d openai=%d anthropic=%d body=%s", out.Code, openai.Load(), anthropic.Load(), out.Body.String())
+		}
+		if openai.Load() != 0 {
+			t.Fatalf("incompatible route spent %d upstream calls", openai.Load())
+		}
+	})
+
+	t.Run("sole incompatible candidate still returns 400", func(t *testing.T) {
+		s, openai, _ := fixture(t, false)
+		out := sendTestRequest(s, string(body))
+		if out.Code != http.StatusBadRequest || !strings.Contains(out.Body.String(), "OpenAI route cannot preserve non-text tool results") {
+			t.Fatalf("status=%d body=%s", out.Code, out.Body.String())
+		}
+		if openai.Load() != 0 {
+			t.Fatalf("incompatible route spent %d upstream calls", openai.Load())
+		}
+	})
+}
