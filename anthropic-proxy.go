@@ -679,6 +679,7 @@ type claudeIdentityCacheEntry struct {
 	modifiedAt time.Time
 	size       int64
 	accountKey string
+	deviceID   string
 }
 
 type claudeAccountSticky struct {
@@ -5508,33 +5509,34 @@ func (s *proxyServer) configuredClaudeProfiles() []claudeUsageProfile {
 	return profiles
 }
 
-func readClaudeProfileAccountKey(profile claudeUsageProfile) string {
+func readClaudeProfileIdentity(profile claudeUsageProfile) (accountKey, deviceID string) {
 	if profile.CachePath == "" {
-		return ""
+		return "", ""
 	}
 	data, err := os.ReadFile(expandHomePath(profile.CachePath))
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	var state struct {
+		UserID       string `json:"userID"`
 		OAuthAccount struct {
 			AccountUUID      string `json:"accountUuid"`
 			OrganizationUUID string `json:"organizationUuid"`
 		} `json:"oauthAccount"`
 	}
 	if err := json.Unmarshal(data, &state); err != nil {
-		return ""
+		return "", ""
 	}
-	if state.OAuthAccount.AccountUUID != "" && state.OAuthAccount.OrganizationUUID != "" {
-		return "account:" + state.OAuthAccount.AccountUUID + "/organization:" + state.OAuthAccount.OrganizationUUID
+	deviceID = strings.TrimSpace(state.UserID)
+	switch {
+	case state.OAuthAccount.AccountUUID != "" && state.OAuthAccount.OrganizationUUID != "":
+		accountKey = "account:" + state.OAuthAccount.AccountUUID + "/organization:" + state.OAuthAccount.OrganizationUUID
+	case state.OAuthAccount.AccountUUID != "":
+		accountKey = "account:" + state.OAuthAccount.AccountUUID
+	case state.OAuthAccount.OrganizationUUID != "":
+		accountKey = "organization:" + state.OAuthAccount.OrganizationUUID
 	}
-	if state.OAuthAccount.AccountUUID != "" {
-		return "account:" + state.OAuthAccount.AccountUUID
-	}
-	if state.OAuthAccount.OrganizationUUID != "" {
-		return "organization:" + state.OAuthAccount.OrganizationUUID
-	}
-	return ""
+	return accountKey, deviceID
 }
 
 func (s *proxyServer) claudeProfileAccountKey(profile claudeUsageProfile) string {
@@ -5554,33 +5556,54 @@ func (s *proxyServer) claudeProfileAccountKey(profile claudeUsageProfile) string
 	if cached, ok := s.claudeIdentities[path]; ok && cached.size == info.Size() && cached.modifiedAt.Equal(info.ModTime()) {
 		return cached.accountKey
 	}
-	key := readClaudeProfileAccountKey(profile)
-	s.claudeIdentities[path] = claudeIdentityCacheEntry{modifiedAt: info.ModTime(), size: info.Size(), accountKey: key}
+	key, deviceID := readClaudeProfileIdentity(profile)
+	s.claudeIdentities[path] = claudeIdentityCacheEntry{modifiedAt: info.ModTime(), size: info.Size(), accountKey: key, deviceID: deviceID}
 	return key
 }
 
-// claudeProfileAccountUUID extracts the bare account UUID from the profile's
-// cached "account:<uuid>[/organization:<org>]" key. "" when the profile's
-// credentials do not identify an account.
-func (s *proxyServer) claudeProfileAccountUUID(profile claudeUsageProfile) string {
-	key := s.claudeProfileAccountKey(profile)
-	if !strings.HasPrefix(key, "account:") {
-		return ""
+// claudeProfileMetadataIdentity returns the serving profile's own account
+// UUID and device ID, read once from its .claude.json and cached by mtime.
+func (s *proxyServer) claudeProfileMetadataIdentity(profile claudeUsageProfile) (accountUUID, deviceID string) {
+	path := expandHomePath(profile.CachePath)
+	if path == "" {
+		return "", ""
 	}
-	uuid := strings.TrimPrefix(key, "account:")
-	if i := strings.Index(uuid, "/organization:"); i >= 0 {
-		uuid = uuid[:i]
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", ""
 	}
-	return uuid
+	s.claudeIdentityMu.Lock()
+	defer s.claudeIdentityMu.Unlock()
+	if s.claudeIdentities == nil {
+		s.claudeIdentities = map[string]claudeIdentityCacheEntry{}
+	}
+	cached, ok := s.claudeIdentities[path]
+	if !ok || cached.size != info.Size() || !cached.modifiedAt.Equal(info.ModTime()) {
+		key, dev := readClaudeProfileIdentity(profile)
+		cached = claudeIdentityCacheEntry{modifiedAt: info.ModTime(), size: info.Size(), accountKey: key, deviceID: dev}
+		s.claudeIdentities[path] = cached
+	}
+	accountUUID = ""
+	if strings.HasPrefix(cached.accountKey, "account:") {
+		accountUUID = strings.TrimPrefix(cached.accountKey, "account:")
+		if i := strings.Index(accountUUID, "/organization:"); i >= 0 {
+			accountUUID = accountUUID[:i]
+		}
+	}
+	return accountUUID, cached.deviceID
 }
 
-// rewriteClaudeMetadataAccountUUID replaces the account UUID inside
-// metadata.user_id with the UUID of the profile actually serving the request:
-// a foreign account UUID must never leak upstream on a multi-account pool.
-// Both the JSON envelope form ("account_uuid" field) and the legacy
-// "user_<hash>_account_<uuid>_session_<sid>" string are handled. The metadata
-// map is cloned; the caller's payload map is the only map mutated.
-func rewriteClaudeMetadataAccountUUID(payload map[string]any, accountUUID string) bool {
+// rewriteClaudeMetadataIdentity replaces the account UUID and device ID inside
+// metadata.user_id with the identity of the profile actually serving the
+// request: a foreign account UUID or a shared host hash must never leak
+// upstream on a multi-account pool. Both the JSON envelope form
+// ("account_uuid"/"device_id" fields) and the legacy
+// "user_<hash>_account_<uuid>_session_<sid>" string are handled. A present
+// "account_uuid" key is always aligned (even to ""); a present "device_id" key
+// is only replaced when the profile actually reports a userID, so profiles
+// without one keep their device claim. The metadata map is cloned; the
+// caller's payload map is the only map mutated.
+func rewriteClaudeMetadataIdentity(payload map[string]any, accountUUID, deviceID string) bool {
 	metadata, ok := payload["metadata"].(map[string]any)
 	if !ok {
 		return false
@@ -5592,11 +5615,18 @@ func rewriteClaudeMetadataAccountUUID(payload map[string]any, accountUUID string
 	replaced := ""
 	var identity map[string]any
 	if err := json.Unmarshal([]byte(userID), &identity); err == nil && identity != nil {
-		current, present := identity["account_uuid"]
-		if !present || current == accountUUID {
+		changed := false
+		if current, present := identity["account_uuid"]; present && current != accountUUID {
+			identity["account_uuid"] = accountUUID
+			changed = true
+		}
+		if current, present := identity["device_id"]; present && deviceID != "" && current != deviceID {
+			identity["device_id"] = deviceID
+			changed = true
+		}
+		if !changed {
 			return false
 		}
-		identity["account_uuid"] = accountUUID
 		encoded, err := json.Marshal(identity)
 		if err != nil {
 			return false
@@ -5609,10 +5639,22 @@ func rewriteClaudeMetadataAccountUUID(payload map[string]any, accountUUID string
 			return false
 		}
 		sessionAt += accountAt
-		if userID[accountAt:sessionAt] == accountUUID {
+		rewritten := userID
+		if rewritten[accountAt:sessionAt] != accountUUID {
+			rewritten = rewritten[:accountAt] + accountUUID + rewritten[sessionAt:]
+		}
+		if deviceID != "" {
+			// The hash between "user_" and "_account_" is the device claim.
+			hashAt := len("user_")
+			accountSep := strings.Index(rewritten, "_account_")
+			if rewritten[hashAt:accountSep] != deviceID {
+				rewritten = rewritten[:hashAt] + deviceID + rewritten[accountSep:]
+			}
+		}
+		if rewritten == userID {
 			return false
 		}
-		replaced = userID[:accountAt] + accountUUID + userID[sessionAt:]
+		replaced = rewritten
 	} else {
 		return false
 	}
@@ -9393,12 +9435,12 @@ func (s *proxyServer) buildAttemptBody(body []byte, payload map[string]any, cand
 		profile = profiles[0]
 	}
 	// A request forwarded on the Claude subscription pool must carry the
-	// serving account's UUID in metadata.user_id, never the UUID of whichever
-	// account the client originally authenticated as.
+	// serving account's own identity in metadata.user_id, never the UUID or
+	// device hash of whichever account the client authenticated as.
 	rewriteAccountUUID := providerName == s.cfg.ClaudeUsage.Provider
-	accountUUID := ""
+	accountUUID, deviceID := "", ""
 	if rewriteAccountUUID {
-		accountUUID = s.claudeProfileAccountUUID(profile)
+		accountUUID, deviceID = s.claudeProfileMetadataIdentity(profile)
 	}
 	provider := s.cfg.Providers[providerName]
 	history := detectThinkingHistory(payload)
@@ -9453,7 +9495,7 @@ func (s *proxyServer) buildAttemptBody(body []byte, payload map[string]any, cand
 			}
 		}
 		if rewriteAccountUUID {
-			rewriteClaudeMetadataAccountUUID(fresh, accountUUID)
+			rewriteClaudeMetadataIdentity(fresh, accountUUID, deviceID)
 		}
 		if openAIChat {
 			return anthropicToOpenAIRequest(fresh, overrides)
@@ -9474,7 +9516,7 @@ func (s *proxyServer) buildAttemptBody(body []byte, payload map[string]any, cand
 		for key, value := range payload {
 			fresh[key] = value
 		}
-		if !rewriteClaudeMetadataAccountUUID(fresh, accountUUID) {
+		if !rewriteClaudeMetadataIdentity(fresh, accountUUID, deviceID) {
 			return body, nil
 		}
 		return json.Marshal(fresh)
@@ -9487,7 +9529,7 @@ func (s *proxyServer) buildAttemptBody(body []byte, payload map[string]any, cand
 	}
 	fresh["model"] = candidate.Upstream
 	if rewriteAccountUUID {
-		rewriteClaudeMetadataAccountUUID(fresh, accountUUID)
+		rewriteClaudeMetadataIdentity(fresh, accountUUID, deviceID)
 	}
 	return json.Marshal(fresh)
 }
