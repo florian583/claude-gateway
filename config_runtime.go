@@ -370,6 +370,9 @@ func (s *proxyServer) configuredClaudeUsageStatus() map[string]any {
 			}
 			candidate := modelConfig{Provider: m.Provider, Upstream: m.Upstream, AccountPool: m.AccountPool}
 			blocked, state := s.providerBlockForCandidate(m.Provider+"@"+id, candidate)
+			if !blocked && p.CredentialsService != "" && claudeCredentialLoggedOut(p.CredentialsService) {
+				blocked, state.Reason = true, claudeLoggedOutReason
+			}
 			workerReason := s.claudeWorkerReserveReason(snapshot, candidate)
 			eligibility[name] = map[string]any{"eligible": !blocked && s.snapshotAllowedForCandidate(snapshot, candidate) && workerReason == "", "blockReason": state.Reason, "blockedUntil": state.BlockedUntil, "workerReserveReason": workerReason}
 		}

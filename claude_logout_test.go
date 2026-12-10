@@ -326,3 +326,27 @@ func TestContextOverflowMovesToLargerWindow(t *testing.T) {
 		})
 	}
 }
+
+func TestLoggedOutAccountReportsAuthBlockedInRoutingAndUsageRefresh(t *testing.T) {
+	cfg := compileFixture(t, testClaudeConfig(t))
+	s := testProxy(t, cfg)
+	first := cfg.ClaudeUsage.AccountProfiles["first"]
+	forgetClaudeLogout(t, first)
+	markClaudeCredentialLoggedOut(first, "logged-out")
+
+	s.refreshClaudeUsageProfiles(context.Background(), true)
+	if blocked, state := s.providerBlocked(cfg.ClaudeUsage.Provider + "@" + first.Name); !blocked || state.Reason != claudeLoggedOutReason {
+		t.Fatalf("refreshClaudeUsageProfiles did not record auth_logged_out block: blocked=%v state=%+v", blocked, state)
+	}
+
+	status := s.configuredClaudeUsageStatus()
+	profiles := status["profiles"].(map[string]any)
+	entry := profiles[first.Name].(map[string]any)
+	models := entry["models"].(map[string]any)
+	for name, raw := range models {
+		m := raw.(map[string]any)
+		if m["eligible"] != false || m["blockReason"] != claudeLoggedOutReason {
+			t.Fatalf("model %s routing status=%+v, want eligible=false blockReason=%q", name, m, claudeLoggedOutReason)
+		}
+	}
+}
