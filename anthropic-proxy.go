@@ -41,6 +41,7 @@ type config struct {
 	RemoteTokenFile string                    `json:"-"`
 	RemoteListen    []string                  `json:"-"`
 	ScopedListeners []scopedListenerDefinition `json:"-"`
+	DenyPaidFallbackForBots bool               `json:"-"`
 	DefaultProvider string                    `json:"defaultProvider"`
 	Providers       map[string]providerConfig `json:"providers"`
 	Chains          map[string]routeChain     `json:"chains"`
@@ -1341,6 +1342,18 @@ func listenerAccountPool(r *http.Request) string {
 	return pool
 }
 
+// listenerDenyPaidFallbackContextKey marks requests accepted on a scoped
+// listener that must never spend metered-provider budget.
+type listenerDenyPaidFallbackContextKey struct{}
+
+func listenerDenyPaidFallback(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	deny, _ := r.Context().Value(listenerDenyPaidFallbackContextKey{}).(bool)
+	return deny
+}
+
 // scopeModelToAccountPool rewrites every claude-subscription leg in the
 // selected route (candidate and configured fallbacks) to the listener-scoped
 // pool. Fallbacks are deep-copied so cfg.Models is never mutated in place.
@@ -1372,7 +1385,11 @@ func (s *proxyServer) scopedHandler(sc scopedListenerDefinition) http.Handler {
 	usage := firstNonEmpty(sc.Usage, sc.AccountPool)
 	return s.remoteClientGuard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Proxy-Usage", usage)
-		handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), listenerAccountPoolContextKey{}, sc.AccountPool)))
+		ctx := context.WithValue(r.Context(), listenerAccountPoolContextKey{}, sc.AccountPool)
+		if sc.DenyPaidFallback {
+			ctx = context.WithValue(ctx, listenerDenyPaidFallbackContextKey{}, true)
+		}
+		handler.ServeHTTP(w, r.WithContext(ctx))
 	}))
 }
 
@@ -8268,18 +8285,27 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 			claudePoolVisited = true
 			claudeLegAttempted = true
 		}
-		if s.cfg.Definition != nil && !paidStarted && s.cfg.Providers[providerName].Billing == "metered" {
-			if !paidEvidence.allowed(selected) && !paidEvidence.loadAllowed(selected) {
+		if s.cfg.Definition != nil && s.cfg.Providers[providerName].Billing == "metered" {
+			denyReason := ""
+			switch {
+			case listenerDenyPaidFallback(r):
+				denyReason = "listener_paid_fallback_denied"
+			case s.cfg.DenyPaidFallbackForBots && isAutomatedBotRequest(r):
+				denyReason = "bot_paid_fallback_denied"
+			case !paidStarted && !paidEvidence.allowed(selected) && !paidEvidence.loadAllowed(selected):
+				denyReason = "configured_cost_policy"
+			}
+			if denyReason != "" {
 				var limitErr *upstreamRateLimitError
 				if errors.As(lastErr, &limitErr) {
 					if firstRateLimitErr == nil {
 						firstRateLimitErr = limitErr
 					}
 				} else {
-					lastErr = errors.New("metered fallback suppressed by configured cost policy")
+					lastErr = fmt.Errorf("metered provider suppressed (%s)", denyReason)
 				}
 				s.recordAttempt(trace, selected, candidate, i, time.Now(), 0, false, "paid_fallback_suppressed")
-				log.Printf("metered fallback suppressed request=%s provider=%s model=%q reason=configured_cost_policy", trace.ID, providerName, selected.Requested)
+				log.Printf("metered fallback suppressed request=%s provider=%s model=%q reason=%s", trace.ID, providerName, selected.Requested, denyReason)
 				continue
 			}
 		}
