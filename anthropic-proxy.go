@@ -40,6 +40,7 @@ type config struct {
 	AlsoListen      []string                  `json:"alsoListen"`
 	RemoteTokenFile string                    `json:"-"`
 	RemoteListen    []string                  `json:"-"`
+	ScopedListeners []scopedListenerDefinition `json:"-"`
 	DefaultProvider string                    `json:"defaultProvider"`
 	Providers       map[string]providerConfig `json:"providers"`
 	Chains          map[string]routeChain     `json:"chains"`
@@ -1247,6 +1248,13 @@ func serve(cfg config) error {
 	if cfg.RigListen != "" {
 		addresses = append(addresses, cfg.RigListen)
 	}
+	for _, sc := range cfg.ScopedListeners {
+		servers = append(servers, &http.Server{
+			Addr:              sc.Listen,
+			Handler:           server.scopedHandler(sc),
+			ReadHeaderTimeout: 30 * time.Second,
+		})
+	}
 	for _, addr := range addresses {
 		listenerHandler := handler
 		if addr == cfg.RigListen {
@@ -1276,6 +1284,9 @@ func serve(cfg config) error {
 	}
 	for _, extra := range cfg.RemoteListen {
 		log.Printf("anthropic proxy listening for remote clients on %s", extra)
+	}
+	for _, sc := range cfg.ScopedListeners {
+		log.Printf("anthropic proxy listening for scoped pool=%q usage=%q on %s", sc.AccountPool, firstNonEmpty(sc.Usage, sc.AccountPool), sc.Listen)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -1317,6 +1328,53 @@ func serve(cfg config) error {
 }
 
 type rigEndpointContextKey struct{}
+
+// listenerAccountPoolContextKey pins a request accepted on a scoped listener
+// to a single configured accountPool for every claude-subscription leg.
+type listenerAccountPoolContextKey struct{}
+
+func listenerAccountPool(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	pool, _ := r.Context().Value(listenerAccountPoolContextKey{}).(string)
+	return pool
+}
+
+// scopeModelToAccountPool rewrites every claude-subscription leg in the
+// selected route (candidate and configured fallbacks) to the listener-scoped
+// pool. Fallbacks are deep-copied so cfg.Models is never mutated in place.
+func scopeModelToAccountPool(selected modelConfig, scopedPool string, stickySeconds int, providers map[string]providerConfig) modelConfig {
+	pin := func(m modelConfig) modelConfig {
+		if providers[m.Provider].Variant == "claude-subscription" {
+			m.AccountPool = scopedPool
+			m.AccountStickySeconds = stickySeconds
+		}
+		return m
+	}
+	selected = pin(selected)
+	if len(selected.Fallbacks) > 0 {
+		legs := append([]modelConfig(nil), selected.Fallbacks...)
+		for i := range legs {
+			legs[i] = pin(legs[i])
+		}
+		selected.Fallbacks = legs
+	}
+	return selected
+}
+
+// scopedHandler serves the full model/chain surface of the proxy on a
+// dedicated listener while confining every claude-subscription leg to
+// sc.AccountPool. The remote-client token guard is identical to the main
+// listener's: loopback callers pass, off-machine callers authenticate.
+func (s *proxyServer) scopedHandler(sc scopedListenerDefinition) http.Handler {
+	handler := s.handler()
+	usage := firstNonEmpty(sc.Usage, sc.AccountPool)
+	return s.remoteClientGuard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Proxy-Usage", usage)
+		handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), listenerAccountPoolContextKey{}, sc.AccountPool)))
+	}))
+}
 
 func (s *proxyServer) handler() http.Handler {
 	mux := http.NewServeMux()
@@ -9389,6 +9447,9 @@ func (s *proxyServer) normalizeRequest(r *http.Request) ([]byte, map[string]any,
 		selected.Requested = model
 		if rig {
 			selected.ResponseAlias = model
+		}
+		if scopedPool := listenerAccountPool(r); scopedPool != "" && s.cfg.Definition != nil {
+			selected = scopeModelToAccountPool(selected, scopedPool, s.cfg.Definition.AccountPools[scopedPool].StickySeconds, s.cfg.Providers)
 		}
 	}
 	mutated := normalizeHistoricalToolIDs(payload)

@@ -21,6 +21,11 @@ func (s *proxyServer) profilesForCandidate(m modelConfig, r *http.Request) []cla
 	if pool == "" {
 		pool = s.cfg.Definition.Providers[s.cfg.ClaudeUsage.Provider].Auth.Pool
 	}
+	// A scoped listener pins every claude-subscription leg to its configured
+	// pool even on paths that bypass normalizeRequest's model rewrite.
+	if scopedPool := listenerAccountPool(r); scopedPool != "" {
+		pool = scopedPool
+	}
 	def, ok := s.cfg.Definition.AccountPools[pool]
 	if !ok {
 		return nil

@@ -1,0 +1,219 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+// scopedTracker counts upstream calls keyed by the synthetic profile token.
+type scopedTracker struct {
+	mu    sync.Mutex
+	calls map[string]int
+}
+
+func (tr *scopedTracker) count(name string) int {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return tr.calls[name]
+}
+
+// newScopedFixture builds two Claude pools sharing profile "second" plus a
+// non-Claude backup leg, and counts upstream calls per bearer token.
+func newScopedFixture(t *testing.T, secondRateLimited bool) (*proxyServer, *scopedTracker, *atomic.Int32) {
+	t.Helper()
+	tracker := &scopedTracker{calls: map[string]int{}}
+	var backup atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/oauth/usage" {
+			io.WriteString(w, `{"five_hour":{"utilization":10},"seven_day":{"utilization":10}}`)
+			return
+		}
+		if r.URL.Path == "/backup" {
+			backup.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, testMessageResponse)
+			return
+		}
+		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer sk-ant-oat-test-")
+		tracker.mu.Lock()
+		tracker.calls[token]++
+		tracker.mu.Unlock()
+		if secondRateLimited && token == "second" {
+			w.WriteHeader(429)
+			io.WriteString(w, `{"error":{"type":"rate_limit_error","message":"quota exceeded"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, testMessageResponse)
+	}))
+	t.Cleanup(upstream.Close)
+
+	f := testClaudeConfig(t)
+	f.AccountPools = map[string]accountPoolDefinition{
+		"personal":   {Profiles: []string{"first", "second"}, StickySeconds: 90},
+		"automation": {Profiles: []string{"second"}, StickySeconds: 90},
+	}
+	p := f.Providers["endpoint"]
+	p.Auth = authDefinition{Type: "claude-profile-pool", Pool: "personal"}
+	f.Providers["endpoint"] = p
+	f.Providers["backup"] = providerDefinition{Protocol: "anthropic", BaseURL: upstream.URL, MessagesPath: "/backup", Billing: "local", Auth: authDefinition{Type: "none"}}
+	f.Models["backupmodel"] = modelDefinition{Provider: "backup", Upstream: "backup-model", ContextWindow: 1000000, SupportsTools: true}
+	f.Chains["main"] = chainDefinition{Steps: []chainStep{{Model: "model"}, {Model: "backupmodel"}}, RequestTimeoutMS: 5000, FirstContentTimeoutMS: 2000}
+	cfg := compileFixture(t, f)
+	ep := cfg.Providers["endpoint"]
+	ep.BaseURL = upstream.URL
+	cfg.Providers["endpoint"] = ep
+	seedTestCredentials(t, cfg)
+	return testProxy(t, cfg), tracker, &backup
+}
+
+func scopedRequest(s *proxyServer, sc scopedListenerDefinition, path, payload, remoteAddr string, headers map[string]string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", path, strings.NewReader(payload))
+	r.RemoteAddr = remoteAddr
+	for k, v := range headers {
+		r.Header.Set(k, v)
+	}
+	w := httptest.NewRecorder()
+	s.scopedHandler(sc).ServeHTTP(w, r)
+	return w
+}
+
+func TestScopedListenerIsolatesClaudePool(t *testing.T) {
+	sc := scopedListenerDefinition{Listen: "127.0.0.1:48106", AccountPool: "automation", Usage: "automation"}
+	body := `{"model":"test","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`
+
+	t.Run("only scoped pool profile is served", func(t *testing.T) {
+		s, tracker, _ := newScopedFixture(t, false)
+		out := scopedRequest(s, sc, "/v1/messages", body, "127.0.0.1:5555", nil)
+		if out.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", out.Code, out.Body.String())
+		}
+		if got := out.Header().Get("X-Proxy-Usage"); got != "automation" {
+			t.Fatalf("X-Proxy-Usage=%q", got)
+		}
+		if tracker.count("second") != 1 || tracker.count("first") != 0 {
+			t.Fatalf("scoped call spread outside pool: %v", tracker.calls)
+		}
+	})
+
+	t.Run("quota exhaustion cascades to non-Claude leg, never the other pool", func(t *testing.T) {
+		s, tracker, backup := newScopedFixture(t, true)
+		out := scopedRequest(s, sc, "/v1/messages", body, "127.0.0.1:5555", nil)
+		if out.Code != http.StatusOK || backup.Load() != 1 {
+			t.Fatalf("status=%d backup=%d body=%s", out.Code, backup.Load(), out.Body.String())
+		}
+		if tracker.count("first") != 0 {
+			t.Fatalf("scoped request inherited headroom from foreign pool: %v", tracker.calls)
+		}
+	})
+
+	t.Run("count_tokens is confined to the scoped pool", func(t *testing.T) {
+		s, tracker, _ := newScopedFixture(t, false)
+		out := scopedRequest(s, sc, "/v1/messages/count_tokens", body, "127.0.0.1:5555", nil)
+		if out.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", out.Code, out.Body.String())
+		}
+		if tracker.count("first") != 0 {
+			t.Fatalf("count_tokens touched foreign profile: %v", tracker.calls)
+		}
+	})
+
+	t.Run("main listener still uses the unscoped pool", func(t *testing.T) {
+		s, tracker, _ := newScopedFixture(t, false)
+		out := sendTestRequest(s, body)
+		if out.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", out.Code, out.Body.String())
+		}
+		if tracker.count("first") != 1 {
+			t.Fatalf("cfg.Models mutated by scoping: %v", tracker.calls)
+		}
+	})
+
+	t.Run("remote callers must authenticate with the shared token", func(t *testing.T) {
+		s, tracker, _ := newScopedFixture(t, false)
+		s.cfg.RemoteTokenFile = filepath.Join(t.TempDir(), "token")
+		s.remoteToken = "synthetic-shared-token"
+		out := scopedRequest(s, sc, "/v1/messages", body, "10.0.0.5:4000", nil)
+		if out.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated remote caller got %d", out.Code)
+		}
+		out = scopedRequest(s, sc, "/v1/messages", body, "10.0.0.5:4000", map[string]string{"X-Proxy-Token": "synthetic-shared-token"})
+		if out.Code != http.StatusOK || tracker.count("second") != 1 {
+			t.Fatalf("authenticated remote caller status=%d calls=%v", out.Code, tracker.calls)
+		}
+	})
+}
+
+func TestScopedListenerConfigValidation(t *testing.T) {
+	base := func() fileConfig {
+		f := testConfig("http://127.0.0.1:1", "anthropic")
+		f.Profiles = map[string]profileDefinition{"a": {Command: []string{"claude"}, ConfigDir: filepath.Join(t.TempDir(), "a")}}
+		f.AccountPools = map[string]accountPoolDefinition{"automation": {Profiles: []string{"a"}}}
+		return f
+	}
+	reject := []struct {
+		name string
+		edit func(*fileConfig)
+	}{
+		{"unknown-pool", func(f *fileConfig) {
+			f.ScopedListeners = []scopedListenerDefinition{{Listen: "127.0.0.1:48106", AccountPool: "missing"}}
+		}},
+		{"empty-pool", func(f *fileConfig) {
+			f.ScopedListeners = []scopedListenerDefinition{{Listen: "127.0.0.1:48106"}}
+		}},
+		{"collide-listen", func(f *fileConfig) {
+			f.ScopedListeners = []scopedListenerDefinition{{Listen: f.Listen, AccountPool: "automation"}}
+		}},
+		{"collide-alsoListen", func(f *fileConfig) {
+			f.AlsoListen = []string{"127.0.0.1:48106"}
+			f.ScopedListeners = []scopedListenerDefinition{{Listen: "127.0.0.1:48106", AccountPool: "automation"}}
+		}},
+		{"collide-rigListen", func(f *fileConfig) {
+			f.RigListen = "127.0.0.1:48106"
+			f.RigModels = map[string]string{"rig-test": "test"}
+			f.ScopedListeners = []scopedListenerDefinition{{Listen: "127.0.0.1:48106", AccountPool: "automation"}}
+		}},
+		{"collide-scoped", func(f *fileConfig) {
+			f.ScopedListeners = []scopedListenerDefinition{
+				{Listen: "127.0.0.1:48106", AccountPool: "automation"},
+				{Listen: "127.0.0.1:48106", AccountPool: "automation"},
+			}
+		}},
+		{"non-loopback", func(f *fileConfig) {
+			f.ScopedListeners = []scopedListenerDefinition{{Listen: "0.0.0.0:48106", AccountPool: "automation"}}
+		}},
+		{"invalid-usage", func(f *fileConfig) {
+			f.ScopedListeners = []scopedListenerDefinition{{Listen: "127.0.0.1:48106", AccountPool: "automation", Usage: "bad label!"}}
+		}},
+	}
+	for _, tc := range reject {
+		t.Run(tc.name, func(t *testing.T) {
+			f := base()
+			tc.edit(&f)
+			raw, _ := json.Marshal(f)
+			if _, err := decodeFileConfig(filepath.Join(t.TempDir(), "config.json"), raw); err == nil {
+				t.Fatal("invalid scopedListeners config accepted")
+			}
+		})
+	}
+	t.Run("non-loopback allowed with flag", func(t *testing.T) {
+		f := base()
+		f.AllowNonLoopbackListen = true
+		f.ScopedListeners = []scopedListenerDefinition{{Listen: "0.0.0.0:48106", AccountPool: "automation", Usage: "automation"}}
+		raw, _ := json.Marshal(f)
+		cfg, err := decodeFileConfig(filepath.Join(t.TempDir(), "config.json"), raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.ScopedListeners) != 1 || cfg.ScopedListeners[0].AccountPool != "automation" {
+			t.Fatalf("scoped listener not carried into compiled config: %+v", cfg.ScopedListeners)
+		}
+	})
+}
