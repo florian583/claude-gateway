@@ -1152,66 +1152,67 @@ func (w *rotatingLogWriter) Close() error {
 }
 
 type proxyServer struct {
-	passiveConcurrency       concurrencyTelemetry
-	errorTraceMu             sync.Mutex
-	errorTraceSequence       uint64
-	providerState            routingState
-	activeRequests           atomic.Int64
-	draining                 atomic.Bool
-	claudePoolSaturatedMu    sync.Mutex
-	claudePoolSaturatedSince map[string]int64
-	cfg                      config
-	providers                map[string]*url.URL
-	clients                  map[string]*http.Client
-	claudeProfileClients     map[string]*http.Client
-	transports               []*http.Transport
-	metrics                  *metricsStore
-	ollamaUse                ollamaUsageCache
-	clineUse                 clineUsageCache
-	browserUse               browserUsageCache
-	browserUsagePath         string
-	claudeUse                claudeUsageCache
-	claudeIdentityMu         sync.Mutex
-	claudeIdentities         map[string]claudeIdentityCacheEntry
-	claudeAccountMu          sync.Mutex
-	claudeAccounts           map[string]claudeAccountSticky
-	claudePersistentPins     map[string]persistedAccountPin
-	claudePinWriter          *accountPinWriter
-	claudePinsClosed         bool
-	claudeAccountInFlight    map[string]int
-	claudeAccountBotInFlight map[string]int
-	claudeSelectionLogMu     sync.Mutex
-	claudeSelectionLogged    map[string]string
-	routeLoadMu              sync.Mutex
-	routeInFlight            map[string]int
-	adaptive                 adaptiveState
-	classifier               classifierState
-	classifierHTTP           *http.Client
-	lastRoutesMu             sync.Mutex
-	lastRoutes               map[string]lastRouteInfo
-	providerStateMu          sync.Mutex
-	providerStates           map[string]providerRuntimeState
-	networkIncident          sharedNetworkIncidentState
-	clockNow                 func() time.Time
-	claudeRefreshMu          sync.Mutex
-	claudeAuthRefreshGate    chan struct{}
-	claudeRefreshInFlight    map[string]bool
-	claudeRefreshLastAttempt map[string]time.Time
-	claudeRefreshFailures    map[string]int
-	claudeRefreshWait        map[string]chan struct{} // per-credentials-service channel closed when the in-flight refresh finishes
-	claudeRefreshCompletedAt map[string]time.Time     // last successful refresh per credentials service
-	claudeUsageAuthVerified  map[string]time.Time     // protected by claudeRefreshMu
-	claudeRefreshRunner      func(context.Context, claudeUsageProfile) error
-	claudeScheduledRunner    func(context.Context) error
-	claudeRefreshStatus      string
-	claudeRefreshSummary     string
-	events                   *eventLog
-	usageHistory             *usageHistoryLog
-	claudePaidFallbackMu     sync.Mutex
-	claudePaidFallback       claudePaidFallbackState
-	kimiOAuth                map[string]*kimiOAuthManager
-	remoteToken              string
-	remoteListenPorts        map[string]bool
+	passiveConcurrency         concurrencyTelemetry
+	errorTraceMu               sync.Mutex
+	errorTraceSequence         uint64
+	providerState              routingState
+	activeRequests             atomic.Int64
+	draining                   atomic.Bool
+	claudePoolSaturatedMu      sync.Mutex
+	claudePoolSaturatedSince   map[string]int64
+	cfg                        config
+	providers                  map[string]*url.URL
+	clients                    map[string]*http.Client
+	claudeProfileClients       map[string]*http.Client
+	transports                 []*http.Transport
+	metrics                    *metricsStore
+	ollamaUse                  ollamaUsageCache
+	clineUse                   clineUsageCache
+	browserUse                 browserUsageCache
+	browserUsagePath           string
+	claudeUse                  claudeUsageCache
+	claudeIdentityMu           sync.Mutex
+	claudeIdentities           map[string]claudeIdentityCacheEntry
+	claudeAccountMu            sync.Mutex
+	claudeAccounts             map[string]claudeAccountSticky
+	claudePersistentPins       map[string]persistedAccountPin
+	claudePinWriter            *accountPinWriter
+	claudePinsClosed           bool
+	claudeAccountInFlight      map[string]int
+	claudeAccountModelInFlight map[string]int
+	claudeAccountBotInFlight   map[string]int
+	claudeSelectionLogMu       sync.Mutex
+	claudeSelectionLogged      map[string]string
+	routeLoadMu                sync.Mutex
+	routeInFlight              map[string]int
+	adaptive                   adaptiveState
+	classifier                 classifierState
+	classifierHTTP             *http.Client
+	lastRoutesMu               sync.Mutex
+	lastRoutes                 map[string]lastRouteInfo
+	providerStateMu            sync.Mutex
+	providerStates             map[string]providerRuntimeState
+	networkIncident            sharedNetworkIncidentState
+	clockNow                   func() time.Time
+	claudeRefreshMu            sync.Mutex
+	claudeAuthRefreshGate      chan struct{}
+	claudeRefreshInFlight      map[string]bool
+	claudeRefreshLastAttempt   map[string]time.Time
+	claudeRefreshFailures      map[string]int
+	claudeRefreshWait          map[string]chan struct{} // per-credentials-service channel closed when the in-flight refresh finishes
+	claudeRefreshCompletedAt   map[string]time.Time     // last successful refresh per credentials service
+	claudeUsageAuthVerified    map[string]time.Time     // protected by claudeRefreshMu
+	claudeRefreshRunner        func(context.Context, claudeUsageProfile) error
+	claudeScheduledRunner      func(context.Context) error
+	claudeRefreshStatus        string
+	claudeRefreshSummary       string
+	events                     *eventLog
+	usageHistory               *usageHistoryLog
+	claudePaidFallbackMu       sync.Mutex
+	claudePaidFallback         claudePaidFallbackState
+	kimiOAuth                  map[string]*kimiOAuthManager
+	remoteToken                string
+	remoteListenPorts          map[string]bool
 }
 
 func main() {
@@ -2081,18 +2082,19 @@ func newProxyServer(cfg config) (*proxyServer, error) {
 			snapshots:  map[string]claudeUsageSnapshot{},
 			refreshing: map[string]chan struct{}{},
 		},
-		claudeIdentities:         map[string]claudeIdentityCacheEntry{},
-		claudeAccounts:           map[string]claudeAccountSticky{},
-		claudeAccountInFlight:    map[string]int{},
-		claudeAccountBotInFlight: map[string]int{},
-		routeInFlight:            map[string]int{},
-		providerStates:           map[string]providerRuntimeState{},
-		networkIncident:          sharedNetworkIncidentState{Signals: map[string]time.Time{}},
-		claudeRefreshInFlight:    map[string]bool{},
-		claudeRefreshStatus:      filepath.Join(refreshDir, "claude-oauth-refresh-status.json"),
-		events:                   newEventLog(filepath.Join(refreshDir, "events.jsonl")),
-		usageHistory:             newUsageHistoryLog(filepath.Join(refreshDir, "usage-history.jsonl")),
-		kimiOAuth:                kimiOAuth,
+		claudeIdentities:           map[string]claudeIdentityCacheEntry{},
+		claudeAccounts:             map[string]claudeAccountSticky{},
+		claudeAccountInFlight:      map[string]int{},
+		claudeAccountModelInFlight: map[string]int{},
+		claudeAccountBotInFlight:   map[string]int{},
+		routeInFlight:              map[string]int{},
+		providerStates:             map[string]providerRuntimeState{},
+		networkIncident:            sharedNetworkIncidentState{Signals: map[string]time.Time{}},
+		claudeRefreshInFlight:      map[string]bool{},
+		claudeRefreshStatus:        filepath.Join(refreshDir, "claude-oauth-refresh-status.json"),
+		events:                     newEventLog(filepath.Join(refreshDir, "events.jsonl")),
+		usageHistory:               newUsageHistoryLog(filepath.Join(refreshDir, "usage-history.jsonl")),
+		kimiOAuth:                  kimiOAuth,
 	}
 	if server.metrics != nil {
 		server.metrics.rollup = newRollupStore(filepath.Join(refreshDir, "rollups"))
@@ -5817,11 +5819,23 @@ func profileInClaudePool(profile claudeUsageProfile, profiles []claudeUsageProfi
 	return false
 }
 
+func claudeModelConcurrencyKey(accountKey, upstream string) string {
+	if accountKey == "" || upstream == "" {
+		return ""
+	}
+	return accountKey + "|" + upstream
+}
+
 func (s *proxyServer) releaseClaudeAccount(profile claudeUsageProfile, bot ...bool) {
+	s.releaseClaudeAccountLease(profile, "", len(bot) > 0 && bot[0])
+}
+
+func (s *proxyServer) releaseClaudeAccountLease(profile claudeUsageProfile, upstream string, bot bool) {
 	key := claudeProfileRegistryKey(profile)
 	if key == "" {
 		return
 	}
+	modelKey := claudeModelConcurrencyKey(key, upstream)
 	s.claudeAccountMu.Lock()
 	defer s.claudeAccountMu.Unlock()
 	if current := s.claudeAccountInFlight[key]; current > 1 {
@@ -5829,7 +5843,14 @@ func (s *proxyServer) releaseClaudeAccount(profile claudeUsageProfile, bot ...bo
 	} else {
 		delete(s.claudeAccountInFlight, key)
 	}
-	if len(bot) > 0 && bot[0] {
+	if modelKey != "" {
+		if current := s.claudeAccountModelInFlight[modelKey]; current > 1 {
+			s.claudeAccountModelInFlight[modelKey] = current - 1
+		} else {
+			delete(s.claudeAccountModelInFlight, modelKey)
+		}
+	}
+	if bot {
 		if current := s.claudeAccountBotInFlight[key]; current > 1 {
 			s.claudeAccountBotInFlight[key] = current - 1
 		} else {
@@ -5864,25 +5885,35 @@ func (s *proxyServer) tryReserveClaudeAccount(profile claudeUsageProfile, candid
 	if key == "" {
 		return nil, true
 	}
+	modelKey := claudeModelConcurrencyKey(key, candidate.Upstream)
 	s.claudeAccountMu.Lock()
 	defer s.claudeAccountMu.Unlock()
 	if s.claudeAccountInFlight == nil {
 		s.claudeAccountInFlight = map[string]int{}
 	}
+	if s.claudeAccountModelInFlight == nil {
+		s.claudeAccountModelInFlight = map[string]int{}
+	}
 	if s.claudeAccountBotInFlight == nil {
 		s.claudeAccountBotInFlight = map[string]int{}
 	}
-	maxConc, maxBotConc := s.claudePoolConcurrencyCaps(candidate)
-	if (maxConc > 0 && s.claudeAccountInFlight[key] >= maxConc) || (bot && maxBotConc > 0 && s.claudeAccountBotInFlight[key] >= maxBotConc) {
+	maxConc, maxModelConc, maxBotConc := s.claudePoolConcurrencyCaps(candidate)
+	if (maxConc > 0 && s.claudeAccountInFlight[key] >= maxConc) ||
+		(maxModelConc > 0 && modelKey != "" && s.claudeAccountModelInFlight[modelKey] >= maxModelConc) ||
+		(bot && maxBotConc > 0 && s.claudeAccountBotInFlight[key] >= maxBotConc) {
 		return nil, false
 	}
 	s.claudeAccountInFlight[key]++
+	if modelKey != "" {
+		s.claudeAccountModelInFlight[modelKey]++
+	}
 	if bot {
 		s.claudeAccountBotInFlight[key]++
 	}
+	upstream := candidate.Upstream
 	var once sync.Once
 	return func() {
-		once.Do(func() { s.releaseClaudeAccount(profile, bot) })
+		once.Do(func() { s.releaseClaudeAccountLease(profile, upstream, bot) })
 	}, true
 }
 
@@ -5959,15 +5990,15 @@ func (s *proxyServer) chooseClaudeAccount(available []availableClaudeAccount, st
 }
 
 // claudePoolConcurrencyCaps returns the per-account concurrency ceilings the
-// pool configures: a cap on every request and a tighter cap for automated bot
-// traffic. Zeros mean uncapped.
-func (s *proxyServer) claudePoolConcurrencyCaps(candidate modelConfig) (int, int) {
+// pool configures: a cap on every request, an optional per-model cap for
+// candidate.Upstream, and a tighter cap for automated bot traffic. Zeros mean uncapped.
+func (s *proxyServer) claudePoolConcurrencyCaps(candidate modelConfig) (int, int, int) {
 	if s.cfg.Definition == nil || !s.claudeSubscriptionCandidate(candidate) {
-		return 0, 0
+		return 0, 0, 0
 	}
 	pool := firstNonEmpty(candidate.AccountPool, s.cfg.Definition.Providers[s.cfg.ClaudeUsage.Provider].Auth.Pool)
 	def := s.cfg.Definition.AccountPools[pool]
-	return def.MaxConcurrentPerProfile, def.MaxBotConcurrentPerProfile
+	return def.MaxConcurrentPerProfile, def.MaxConcurrentPerModel[candidate.Upstream], def.MaxBotConcurrentPerProfile
 }
 
 // claudePoolRequiresCLI reports whether the pool refuses non-Claude-CLI
@@ -6022,16 +6053,23 @@ func (s *proxyServer) chooseClaudeAccountWithPolicy(available []availableClaudeA
 	if s.claudeAccountInFlight == nil {
 		s.claudeAccountInFlight = map[string]int{}
 	}
+	if s.claudeAccountModelInFlight == nil {
+		s.claudeAccountModelInFlight = map[string]int{}
+	}
 	if s.claudeAccountBotInFlight == nil {
 		s.claudeAccountBotInFlight = map[string]int{}
 	}
 
 	if reserve {
-		maxConc, maxBotConc := s.claudePoolConcurrencyCaps(candidate)
-		if maxConc > 0 || (bot && maxBotConc > 0) {
+		maxConc, maxModelConc, maxBotConc := s.claudePoolConcurrencyCaps(candidate)
+		if maxConc > 0 || maxModelConc > 0 || (bot && maxBotConc > 0) {
 			underCap := func(acc availableClaudeAccount) bool {
 				key := claudeProfileRegistryKey(acc.profile)
+				modelKey := claudeModelConcurrencyKey(key, candidate.Upstream)
 				if maxConc > 0 && s.claudeAccountInFlight[key] >= maxConc {
+					return false
+				}
+				if maxModelConc > 0 && modelKey != "" && s.claudeAccountModelInFlight[modelKey] >= maxModelConc {
 					return false
 				}
 				if bot && maxBotConc > 0 && s.claudeAccountBotInFlight[key] >= maxBotConc {
@@ -6123,12 +6161,17 @@ func (s *proxyServer) chooseClaudeAccountWithPolicy(available []availableClaudeA
 		return chosen, nil, stickyChanged, nil
 	}
 	s.claudeAccountInFlight[chosenKey]++
+	chosenModelKey := claudeModelConcurrencyKey(chosenKey, candidate.Upstream)
+	if chosenModelKey != "" {
+		s.claudeAccountModelInFlight[chosenModelKey]++
+	}
 	if bot {
 		s.claudeAccountBotInFlight[chosenKey]++
 	}
+	upstream := candidate.Upstream
 	var once sync.Once
 	return chosen, func() {
-		once.Do(func() { s.releaseClaudeAccount(chosen.profile, bot) })
+		once.Do(func() { s.releaseClaudeAccountLease(chosen.profile, upstream, bot) })
 	}, stickyChanged, nil
 }
 
@@ -6642,6 +6685,7 @@ func (s *proxyServer) claudeUsageSnapshotRefresh(ctx context.Context, auth strin
 		// Only a live authenticated fetch is recovery evidence. Cache/CLI/stale
 		// fallbacks below must never clear an account's auth quarantine.
 		s.recoverClaudeUsageAuth(profile, fetchStarted)
+		s.recoverClaudeUsageQuotaReset(profile, snapshot, fetchStarted)
 	}
 	if fetchErr != nil {
 		delay := 5 * time.Second
@@ -8555,10 +8599,12 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 				if !reserved {
 					releaseCircuitProbe(circuitProbe)
 					s.recordAttempt(trace, selected, candidate, i, time.Now(), 0, i < len(attempts)-1, "concurrency_cap")
+					retryAt := time.Now().Add(2 * time.Second)
+					trace.Skips.noteRetry(retryAt)
 					var previousLimit *upstreamRateLimitError
 					if !errors.As(lastErr, &previousLimit) {
 						lastErr = &upstreamRateLimitError{
-							retryAt: time.Now().Add(2 * time.Second), reason: "concurrency_cap",
+							retryAt: retryAt, reason: "concurrency_cap",
 							message: "all eligible Claude subscription accounts are at the configured per-account concurrency cap; retry shortly",
 						}
 					}

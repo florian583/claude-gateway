@@ -1008,8 +1008,8 @@ func TestRateLimitErrorForwardsAnthropicRatelimitHeaders(t *testing.T) {
 		map[string]string{
 			"Anthropic-Ratelimit-Unified-Status":         "rejected",
 			"Anthropic-Ratelimit-Unified-5h-Utilization": "1.0",
-			"Retry-After":                              "30",
-			"X-Upstream-Internal":                      "secret",
+			"Retry-After":         "30",
+			"X-Upstream-Internal": "secret",
 		})
 	defer upstream.Close()
 	f := testClaudeConfig(t)
@@ -1049,5 +1049,108 @@ func TestRateLimitErrorForwardsAnthropicRatelimitHeaders(t *testing.T) {
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("upstream calls=%d, want 1", calls.Load())
+	}
+}
+
+func TestConcurrencyCapUsesShortRetryAndStripsExhaustedHeaders(t *testing.T) {
+	now := time.Now()
+	skips := &routeSkips{}
+	skips.note("concurrency_cap")
+	skips.noteRetry(now.Add(2 * time.Second))
+	for i := 0; i < 3; i++ {
+		skips.note("claude_configured_quota_limit")
+		skips.noteClaudeReset(now.Add(48 * time.Hour))
+	}
+	last := &upstreamRateLimitError{
+		retryAt: now.Add(48 * time.Hour),
+		reason:  "quota_or_rate_limit",
+		headers: http.Header{
+			"Anthropic-Ratelimit-Unified-Status":    []string{"rejected"},
+			"Anthropic-Ratelimit-Unified-7d-Status": []string{"rejected"},
+			"Anthropic-Ratelimit-Unified-7d-Reset":  []string{"1797159600"},
+		},
+	}
+	got := skips.rateLimitError("claude-opus-5-5", last)
+	if got.reason != "concurrency_cap" {
+		t.Fatalf("reason=%q, want concurrency_cap", got.reason)
+	}
+	if got.headers != nil {
+		t.Fatalf("headers=%v, want nil when an eligible account is only at concurrency_cap", got.headers)
+	}
+	if delay := time.Until(got.retryAt); delay <= 0 || delay > 3*time.Second {
+		t.Fatalf("retryAt delay=%s, want <= 3s (got message=%q)", delay, got.message)
+	}
+	if !strings.Contains(got.message, "; earliest route recovery in 2s") && !strings.Contains(got.message, "; earliest route recovery in 1s") {
+		t.Fatalf("unexpected recovery message: %q", got.message)
+	}
+}
+
+func TestPerModelConcurrencyCapsIsolateOpusFromSonnet(t *testing.T) {
+	f := testClaudeConfig(t)
+	f.AccountPools["claude"] = accountPoolDefinition{
+		Profiles:                []string{"first"},
+		MaxConcurrentPerProfile: 0,
+		MaxConcurrentPerModel: map[string]int{
+			"claude-opus-5-5":   2,
+			"claude-sonnet-5-5": 3,
+		},
+	}
+	opus := f.Models["model"]
+	opus.AccountPool = "claude"
+	opus.Upstream = "claude-opus-5-5"
+	f.Models["opus"] = opus
+	sonnet := f.Models["model"]
+	sonnet.AccountPool = "claude"
+	sonnet.Upstream = "claude-sonnet-5-5"
+	f.Models["sonnet"] = sonnet
+	f.Chains["opus"] = chainDefinition{Steps: []chainStep{{Model: "opus"}}}
+	f.Chains["sonnet"] = chainDefinition{Steps: []chainStep{{Model: "sonnet"}}}
+	f.Aliases["opus"] = "opus"
+	f.Aliases["sonnet"] = "sonnet"
+	cfg := compileFixture(t, f)
+	s := testProxy(t, cfg)
+	profile := cfg.ClaudeUsage.AccountProfiles["first"]
+	opusCand := cfg.Models["opus"]
+	sonnetCand := cfg.Models["sonnet"]
+
+	var releases []func()
+	for i := 0; i < 3; i++ {
+		rel, ok := s.tryReserveClaudeAccount(profile, sonnetCand, false)
+		if !ok {
+			t.Fatalf("sonnet slot %d unexpectedly refused", i+1)
+		}
+		releases = append(releases, rel)
+	}
+	if _, ok := s.tryReserveClaudeAccount(profile, sonnetCand, false); ok {
+		t.Fatal("4th sonnet slot exceeded per-model cap 3")
+	}
+	for i := 0; i < 2; i++ {
+		rel, ok := s.tryReserveClaudeAccount(profile, opusCand, false)
+		if !ok {
+			t.Fatalf("opus slot %d starved by sonnet traffic", i+1)
+		}
+		releases = append(releases, rel)
+	}
+	if _, ok := s.tryReserveClaudeAccount(profile, opusCand, false); ok {
+		t.Fatal("3rd opus slot exceeded per-model cap 2")
+	}
+	for _, rel := range releases {
+		rel()
+	}
+	if len(s.claudeAccountInFlight) != 0 || len(s.claudeAccountModelInFlight) != 0 || len(s.claudeAccountBotInFlight) != 0 {
+		t.Fatalf("in-flight maps leaked: global=%v model=%v bot=%v", s.claudeAccountInFlight, s.claudeAccountModelInFlight, s.claudeAccountBotInFlight)
+	}
+
+	bad := testClaudeConfig(t)
+	bad.AccountPools["claude"] = accountPoolDefinition{
+		Profiles:              []string{"first"},
+		MaxConcurrentPerModel: map[string]int{"claude-opus-5-5": -1},
+	}
+	raw, err := json.Marshal(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeFileConfig(filepath.Join(t.TempDir(), "config.json"), raw); err == nil {
+		t.Fatal("negative per-model concurrency cap compiled without error")
 	}
 }

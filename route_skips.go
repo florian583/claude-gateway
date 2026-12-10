@@ -123,11 +123,17 @@ func (k *routeSkips) rateLimitError(model string, last *upstreamRateLimitError) 
 	if limit := time.Now().Add(maxClientRetryAfter); retryAt.After(limit) {
 		retryAt = limit
 	}
+	reason := last.reason
+	headers := last.headers
+	if k.reasons["concurrency_cap"] > 0 {
+		reason = "concurrency_cap"
+		headers = nil
+	}
 	return &upstreamRateLimitError{
 		retryAt: retryAt,
-		reason:  last.reason,
+		reason:  reason,
 		message: fmt.Sprintf("no route accepted model %q: %s; earliest route recovery %s", model, strings.Join(parts, ", "), recovery),
-		headers: last.headers,
+		headers: headers,
 	}
 }
 
