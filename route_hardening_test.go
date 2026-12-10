@@ -1000,3 +1000,54 @@ func TestRouteIncompatible400SkipsRemainingClaudeAccountsWithoutTrippingCircuit(
 		}
 	}
 }
+
+func TestRateLimitErrorForwardsAnthropicRatelimitHeaders(t *testing.T) {
+	var calls atomic.Int32
+	upstream := countingUpstream(t, &calls, http.StatusTooManyRequests,
+		`{"error":{"type":"rate_limit_error","message":"quota exceeded"}}`,
+		map[string]string{
+			"Anthropic-Ratelimit-Unified-Status":         "rejected",
+			"Anthropic-Ratelimit-Unified-5h-Utilization": "1.0",
+			"Retry-After":                              "30",
+			"X-Upstream-Internal":                      "secret",
+		})
+	defer upstream.Close()
+	f := testClaudeConfig(t)
+	f.AccountPools["hot"] = accountPoolDefinition{Profiles: []string{"first"}}
+	f.AccountPools["locked"] = accountPoolDefinition{Profiles: []string{"second"}, RequireClaudeCLI: true}
+	m := f.Models["model"]
+	m.AccountPool = "hot"
+	f.Models["model"] = m
+	m.AccountPool = "locked"
+	f.Models["locked"] = m
+	f.Chains["main"] = chainDefinition{Steps: []chainStep{{Model: "model"}, {Model: "locked"}}}
+	cfg := compileFixture(t, f)
+	p := cfg.Providers["endpoint"]
+	p.BaseURL = upstream.URL
+	cfg.Providers["endpoint"] = p
+	seedTestCredentials(t, cfg)
+	s := testProxy(t, cfg)
+	// Leg 1 429s (rate-limit headers captured); leg 2 is refused locally by the
+	// requireClaudeCLI pool guard, so the captured rate limit is the error the
+	// client sees. Its Anthropic contract headers must survive, but unrelated
+	// upstream internals must not leak.
+	out := sendTestRequest(s, plainTestRequest)
+	if out.Code != http.StatusTooManyRequests {
+		t.Fatalf("status=%d body=%s", out.Code, out.Body.String())
+	}
+	if got := out.Header().Get("Anthropic-Ratelimit-Unified-Status"); got != "rejected" {
+		t.Fatalf("Anthropic-Ratelimit-Unified-Status=%q", got)
+	}
+	if got := out.Header().Get("Anthropic-Ratelimit-Unified-5h-Utilization"); got != "1.0" {
+		t.Fatalf("Anthropic-Ratelimit-Unified-5h-Utilization=%q", got)
+	}
+	if out.Header().Get("Retry-After") == "" {
+		t.Fatal("Retry-After missing")
+	}
+	if got := out.Header().Get("X-Upstream-Internal"); got != "" {
+		t.Fatalf("upstream internal header leaked: %q", got)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream calls=%d, want 1", calls.Load())
+	}
+}

@@ -127,6 +127,7 @@ func (k *routeSkips) rateLimitError(model string, last *upstreamRateLimitError) 
 		retryAt: retryAt,
 		reason:  last.reason,
 		message: fmt.Sprintf("no route accepted model %q: %s; earliest route recovery %s", model, strings.Join(parts, ", "), recovery),
+		headers: last.headers,
 	}
 }
 

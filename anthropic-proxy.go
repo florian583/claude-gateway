@@ -30,32 +30,32 @@ import (
 )
 
 type config struct {
-	RigListen       string                    `json:"-"`
-	RigModels       map[string]string         `json:"-"`
-	BodyLimits      bodyLimitsConfig          `json:"bodyLimits,omitempty"`
-	Definition      *fileConfig               `json:"-"`
-	SourcePath      string                    `json:"-"`
-	SourceHash      string                    `json:"-"`
-	Listen          string                    `json:"listen"`
-	AlsoListen      []string                  `json:"alsoListen"`
-	RemoteTokenFile string                    `json:"-"`
-	RemoteListen    []string                  `json:"-"`
-	ScopedListeners []scopedListenerDefinition `json:"-"`
-	DenyPaidFallbackForBots bool               `json:"-"`
-	DefaultProvider string                    `json:"defaultProvider"`
-	Providers       map[string]providerConfig `json:"providers"`
-	Chains          map[string]routeChain     `json:"chains"`
-	Models          map[string]modelConfig    `json:"models"`
-	ModelFamilies   []familyRule              `json:"modelFamilies"`
-	Normalize       normalizeConfig           `json:"normalize"`
-	Metrics         metricsConfig             `json:"metrics"`
-	Logging         loggingConfig             `json:"logging"`
-	OllamaUsage     ollamaUsageConfig         `json:"ollamaUsage"`
-	ClineUsage      clineUsageConfig          `json:"clineUsage"`
-	ClaudeUsage     claudeUsageConfig         `json:"claudeUsage"`
-	AdaptiveRouting adaptiveRoutingConfig     `json:"adaptiveRouting"`
-	Classifier      *classifierConfig         `json:"-"`
-	Quarantine      providerQuarantineConfig  `json:"providerQuarantine"`
+	RigListen               string                     `json:"-"`
+	RigModels               map[string]string          `json:"-"`
+	BodyLimits              bodyLimitsConfig           `json:"bodyLimits,omitempty"`
+	Definition              *fileConfig                `json:"-"`
+	SourcePath              string                     `json:"-"`
+	SourceHash              string                     `json:"-"`
+	Listen                  string                     `json:"listen"`
+	AlsoListen              []string                   `json:"alsoListen"`
+	RemoteTokenFile         string                     `json:"-"`
+	RemoteListen            []string                   `json:"-"`
+	ScopedListeners         []scopedListenerDefinition `json:"-"`
+	DenyPaidFallbackForBots bool                       `json:"-"`
+	DefaultProvider         string                     `json:"defaultProvider"`
+	Providers               map[string]providerConfig  `json:"providers"`
+	Chains                  map[string]routeChain      `json:"chains"`
+	Models                  map[string]modelConfig     `json:"models"`
+	ModelFamilies           []familyRule               `json:"modelFamilies"`
+	Normalize               normalizeConfig            `json:"normalize"`
+	Metrics                 metricsConfig              `json:"metrics"`
+	Logging                 loggingConfig              `json:"logging"`
+	OllamaUsage             ollamaUsageConfig          `json:"ollamaUsage"`
+	ClineUsage              clineUsageConfig           `json:"clineUsage"`
+	ClaudeUsage             claudeUsageConfig          `json:"claudeUsage"`
+	AdaptiveRouting         adaptiveRoutingConfig      `json:"adaptiveRouting"`
+	Classifier              *classifierConfig          `json:"-"`
+	Quarantine              providerQuarantineConfig   `json:"providerQuarantine"`
 }
 
 // familyRule matches a requested model name by case-insensitive substring
@@ -1200,7 +1200,7 @@ type proxyServer struct {
 	claudeRefreshFailures    map[string]int
 	claudeRefreshWait        map[string]chan struct{} // per-credentials-service channel closed when the in-flight refresh finishes
 	claudeRefreshCompletedAt map[string]time.Time     // last successful refresh per credentials service
-	claudeUsageAuthVerified  map[string]time.Time // protected by claudeRefreshMu
+	claudeUsageAuthVerified  map[string]time.Time     // protected by claudeRefreshMu
 	claudeRefreshRunner      func(context.Context, claudeUsageProfile) error
 	claudeScheduledRunner    func(context.Context) error
 	claudeRefreshStatus      string
@@ -2081,18 +2081,18 @@ func newProxyServer(cfg config) (*proxyServer, error) {
 			snapshots:  map[string]claudeUsageSnapshot{},
 			refreshing: map[string]chan struct{}{},
 		},
-		claudeIdentities:      map[string]claudeIdentityCacheEntry{},
-		claudeAccounts:        map[string]claudeAccountSticky{},
+		claudeIdentities:         map[string]claudeIdentityCacheEntry{},
+		claudeAccounts:           map[string]claudeAccountSticky{},
 		claudeAccountInFlight:    map[string]int{},
 		claudeAccountBotInFlight: map[string]int{},
-		routeInFlight:         map[string]int{},
-		providerStates:        map[string]providerRuntimeState{},
-		networkIncident:       sharedNetworkIncidentState{Signals: map[string]time.Time{}},
-		claudeRefreshInFlight: map[string]bool{},
-		claudeRefreshStatus:   filepath.Join(refreshDir, "claude-oauth-refresh-status.json"),
-		events:                newEventLog(filepath.Join(refreshDir, "events.jsonl")),
-		usageHistory:          newUsageHistoryLog(filepath.Join(refreshDir, "usage-history.jsonl")),
-		kimiOAuth:             kimiOAuth,
+		routeInFlight:            map[string]int{},
+		providerStates:           map[string]providerRuntimeState{},
+		networkIncident:          sharedNetworkIncidentState{Signals: map[string]time.Time{}},
+		claudeRefreshInFlight:    map[string]bool{},
+		claudeRefreshStatus:      filepath.Join(refreshDir, "claude-oauth-refresh-status.json"),
+		events:                   newEventLog(filepath.Join(refreshDir, "events.jsonl")),
+		usageHistory:             newUsageHistoryLog(filepath.Join(refreshDir, "usage-history.jsonl")),
+		kimiOAuth:                kimiOAuth,
 	}
 	if server.metrics != nil {
 		server.metrics.rollup = newRollupStore(filepath.Join(refreshDir, "rollups"))
@@ -4879,9 +4879,17 @@ func runClaudeOAuthRefreshHelper(ctx context.Context, helperPath string, profile
 	)
 	cmd.Dir = "/private/tmp"
 	cmd.Env = sanitizedClaudeOAuthRefreshEnv(os.Environ())
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
+	var output strings.Builder
+	cmd.Stdout = &output
+	cmd.Stderr = &output
 	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(output.String())
+		if len(detail) > 512 {
+			detail = detail[:512]
+		}
+		if detail != "" {
+			return fmt.Errorf("Claude OAuth refresh helper failed: %w: %s", err, detail)
+		}
 		return fmt.Errorf("Claude OAuth refresh helper failed: %w", err)
 	}
 	return nil
@@ -5017,6 +5025,12 @@ func (s *proxyServer) triggerClaudeOAuthRefreshWithReason(profile claudeUsagePro
 			if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 				s.noteClaudeCredentialRefreshResult(profile, false, started)
 				clearClaudeProfileOAuthToken(profile)
+				if isClaudeAccountOnHoldText(err.Error()) {
+					// A suspended account never recovers by retrying; block it on the
+					// first hold response instead of the 3-failure quarantine.
+					markClaudeAccountOnHold(profile, "")
+					s.markProviderBlocked(s.cfg.ClaudeUsage.Provider+"@"+profile.Name, claudeLoggedOutReason, claudeLogoutRecheck)
+				}
 			}
 			log.Printf("Claude OAuth refresh helper profile=%q failed", profile.Name)
 			return
@@ -6464,13 +6478,17 @@ func (s *proxyServer) fetchClaudeUsageSnapshot(ctx context.Context, auth, profil
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
+		errorBody, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 		if resp.StatusCode == http.StatusTooManyRequests {
 			delay := providerCooldown(resp.Header, nil)
 			s.claudeUse.mu.Lock()
 			s.claudeUse.globalRetryAt = time.Now().Add(delay)
 			s.claudeUse.mu.Unlock()
 			return claudeUsageSnapshot{}, &claudeUsageRateLimit{delay: delay}
+		}
+		if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) &&
+			isClaudeAccountOnHoldText(string(errorBody)) {
+			return claudeUsageSnapshot{}, &claudeAccountOnHoldError{status: resp.StatusCode}
 		}
 		return claudeUsageSnapshot{}, fmt.Errorf("Claude usage endpoint returned status %d", resp.StatusCode)
 	}
@@ -6616,6 +6634,10 @@ func (s *proxyServer) claudeUsageSnapshotRefresh(ctx context.Context, auth strin
 
 	fetchStarted := time.Now()
 	snapshot, fetchErr := s.fetchClaudeUsageSnapshot(ctx, auth, profile.Name)
+	var onHold *claudeAccountOnHoldError
+	if errors.As(fetchErr, &onHold) {
+		markClaudeAccountOnHold(profile, "")
+	}
 	if fetchErr == nil {
 		// Only a live authenticated fetch is recovery evidence. Cache/CLI/stale
 		// fallbacks below must never clear an account's auth quarantine.
@@ -7422,6 +7444,14 @@ func (s *proxyServer) proxy(w http.ResponseWriter, r *http.Request) {
 		var limitErr *upstreamRateLimitError
 		if errors.As(err, &limitErr) {
 			s.recordRequestTerminal(requestID, r, selectedModel, http.StatusTooManyRequests, limitErr.reason, requestStarted)
+			for key, values := range limitErr.headers {
+				if strings.EqualFold(key, "Retry-After") {
+					continue
+				}
+				for _, value := range values {
+					w.Header().Add(key, value)
+				}
+			}
 			w.Header().Set("Retry-After", limitErr.retryAfter())
 			writeAPIError(w, http.StatusTooManyRequests, "rate_limit_error", limitErr.Error())
 			return
@@ -8933,6 +8963,19 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 			}
 			if isQuotaReason(responseFailureReason) {
 				paidEvidence[evidenceKey] = "quota-exhausted"
+			}
+		}
+		// A suspended account answers 400/401/403 with an on-hold marker; block
+		// it on the first such response so the cascade moves to a healthy
+		// account and no refresh, poll or request touches it again.
+		if providerName == s.cfg.ClaudeUsage.Provider && accountAttempt.profile.Name != "" &&
+			(resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+			holdBody, holdReadErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			_ = resp.Body.Close()
+			resp.Body = io.NopCloser(bytes.NewReader(holdBody))
+			if holdReadErr == nil && isClaudeAccountOnHoldText(string(holdBody)) {
+				markClaudeAccountOnHold(accountAttempt.profile, "")
+				s.markProviderBlocked(runtimeProviderName, claudeLoggedOutReason, claudeLogoutRecheck)
 			}
 		}
 		if !countTokens {

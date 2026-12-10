@@ -146,6 +146,52 @@ func TestLoggedOutClaudeAccountIsNeverRetried(t *testing.T) {
 	}
 }
 
+func TestClaudeAccountOnHoldImmediatelyDisablesProfile(t *testing.T) {
+	holdBody := `{"error":"invalid_grant","error_description":"account_on_hold","error_uri":"https://claude.ai/restricted?ref=TS-test"}`
+	if !isClaudeAccountOnHoldText(holdBody) || !isClaudeAccountOnHoldText("visit https://Claude.AI/Restricted") ||
+		isClaudeAccountOnHoldText(`{"error":"invalid_grant","error_description":"stale refresh token"}`) {
+		t.Fatal("on-hold text detection misclassified")
+	}
+	var mu sync.Mutex
+	var calls []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer sk-ant-oat-test-")
+		mu.Lock()
+		calls = append(calls, id)
+		mu.Unlock()
+		if id == "first" {
+			w.WriteHeader(http.StatusUnauthorized)
+			io.WriteString(w, holdBody)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, testMessageResponse)
+	}))
+	defer upstream.Close()
+	cfg := compileFixture(t, testClaudeConfig(t))
+	p := cfg.Providers["endpoint"]
+	p.BaseURL = upstream.URL
+	cfg.Providers["endpoint"] = p
+	seedTestCredentials(t, cfg)
+	s := testProxy(t, cfg)
+	first := cfg.ClaudeUsage.AccountProfiles["first"]
+	forgetClaudeLogout(t, first)
+	out := sendTestRequest(s, plainTestRequest)
+	if out.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", out.Code, out.Body.String())
+	}
+	if !claudeCredentialLoggedOut(first.CredentialsService) {
+		t.Fatal("held account was not logged out on its first on-hold response")
+	}
+	out = sendTestRequest(s, plainTestRequest)
+	mu.Lock()
+	got := strings.Join(calls, ",")
+	mu.Unlock()
+	if out.Code != http.StatusOK || got != "first,second,second" {
+		t.Fatalf("held account retried: status=%d calls=%q", out.Code, got)
+	}
+}
+
 func TestClaudeTokenCountUsesAvailablePoolAccount(t *testing.T) {
 	var mu sync.Mutex
 	var accounts []string
