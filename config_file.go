@@ -42,6 +42,16 @@ type fileConfig struct {
 	ModelPools             map[string]modelPoolDefinition   `json:"modelPools"`
 	Chains                 map[string]chainDefinition       `json:"chains"`
 	Aliases                map[string]string                `json:"aliases"`
+	ScopedListeners        []scopedListenerDefinition       `json:"scopedListeners,omitempty"`
+}
+
+// scopedListenerDefinition pins every claude-subscription leg served on a
+// dedicated listener to a single accountPool: profiles outside that pool can
+// never be attempted, counted, or inherited as quota headroom.
+type scopedListenerDefinition struct {
+	Listen      string `json:"listen"`
+	AccountPool string `json:"accountPool"`
+	Usage       string `json:"usage,omitempty"`
 }
 type clientDefinition struct {
 	MenuModels  map[string]string `json:"menuModels,omitempty"`
@@ -396,6 +406,23 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 			seenListeners[addr] = true
 		}
 	}
+	for _, sc := range f.ScopedListeners {
+		h, p, err := net.SplitHostPort(sc.Listen)
+		n, parseErr := strconv.Atoi(p)
+		if err != nil || parseErr != nil || n < 1 || n > 65535 || net.ParseIP(h) == nil || (!net.ParseIP(h).IsLoopback() && !f.AllowNonLoopbackListen) || seenListeners[sc.Listen] || sc.Listen == f.RigListen {
+			return config{}, errors.New("scopedListeners.listen requires unique literal loopback addresses and nonzero ports")
+		}
+		seenListeners[sc.Listen] = true
+		if sc.AccountPool == "" {
+			return config{}, errors.New("scopedListeners.accountPool is required")
+		}
+		if _, ok := f.AccountPools[sc.AccountPool]; !ok {
+			return config{}, fmt.Errorf("scopedListeners %s references unknown accountPool %q", sc.Listen, sc.AccountPool)
+		}
+		if sc.Usage != "" && !validID(sc.Usage) {
+			return config{}, fmt.Errorf("scopedListeners %s has invalid usage label %q", sc.Listen, sc.Usage)
+		}
+	}
 	if f.StateDir == "" {
 		f.StateDir = "./state"
 	}
@@ -426,6 +453,7 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 	}
 	cfg := config{Definition: &f, Listen: f.Listen, Providers: map[string]providerConfig{}, Models: map[string]modelConfig{}, Chains: map[string]routeChain{}}
 	cfg.AlsoListen = append([]string(nil), f.AlsoListen...)
+	cfg.ScopedListeners = append([]scopedListenerDefinition(nil), f.ScopedListeners...)
 	if f.RemoteClients != nil {
 		cfg.RemoteTokenFile = f.RemoteClients.TokenFile
 		cfg.RemoteListen = append([]string(nil), f.RemoteClients.Listen...)
