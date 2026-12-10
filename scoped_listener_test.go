@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // scopedTracker counts upstream calls keyed by the synthetic profile token.
@@ -147,6 +148,75 @@ func TestScopedListenerIsolatesClaudePool(t *testing.T) {
 		out = scopedRequest(s, sc, "/v1/messages", body, "10.0.0.5:4000", map[string]string{"X-Proxy-Token": "synthetic-shared-token"})
 		if out.Code != http.StatusOK || tracker.count("second") != 1 {
 			t.Fatalf("authenticated remote caller status=%d calls=%v", out.Code, tracker.calls)
+		}
+	})
+}
+
+// paidFallbackFixture builds an unmetered primary (blockable via
+// markProviderBlocked) cascading to an env-keyed metered fallback, and counts
+// calls reaching the paid provider.
+func paidFallbackFixture(t *testing.T, denyBots bool) (*proxyServer, *atomic.Int32) {
+	t.Helper()
+	var paidCalls atomic.Int32
+	paid := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paidCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, testMessageResponse)
+	}))
+	t.Cleanup(paid.Close)
+	f := testConfig("http://127.0.0.1:1", "anthropic")
+	f.DenyPaidFallbackForBots = denyBots
+	f.Providers["paid"] = providerDefinition{Protocol: "anthropic", BaseURL: "https://paid.example", Billing: "metered", Auth: authDefinition{Type: "env", Name: "PORTABLE_PAID_KEY"}}
+	m := f.Models["model"]
+	m.Provider = "paid"
+	f.Models["paid"] = m
+	f.Chains["main"] = chainDefinition{Steps: []chainStep{{Model: "model"}, {Model: "paid"}}, AllowPaidFallback: true, PaidFallbackOn: []string{"quota-exhausted", "route-unavailable"}, RequestTimeoutMS: 5000, FirstContentTimeoutMS: 2000}
+	t.Setenv("PORTABLE_PAID_KEY", "test-token")
+	cfg := compileFixture(t, f)
+	q := cfg.Providers["paid"]
+	q.BaseURL = paid.URL
+	cfg.Providers["paid"] = q
+	s := testProxy(t, cfg)
+	s.markProviderBlocked("endpoint", "ollama_usage_weekly_exhausted", time.Minute)
+	return s, &paidCalls
+}
+
+func TestDenyPaidFallbackForBotsAndScopedListener(t *testing.T) {
+	body := `{"model":"test","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`
+
+	t.Run("interactive request still reaches metered fallback", func(t *testing.T) {
+		s, paid := paidFallbackFixture(t, true)
+		out := sendTestRequestWithHeaders(s, body, map[string]string{"User-Agent": "claude-cli/2.1.341 (external, cli)"}, false)
+		if out.Code != http.StatusOK || paid.Load() != 1 {
+			t.Fatalf("status=%d paid=%d body=%s", out.Code, paid.Load(), out.Body.String())
+		}
+	})
+
+	t.Run("bot request never spends metered provider", func(t *testing.T) {
+		for _, headers := range []map[string]string{
+			{"User-Agent": "claude-cli/2.1.341 (external, cli)", "X-Gateway-Workload": "reviewer-bot"},
+			{"User-Agent": "claude-cli/2.1.341 workload/cron"},
+		} {
+			s, paid := paidFallbackFixture(t, true)
+			out := sendTestRequestWithHeaders(s, body, headers, false)
+			if paid.Load() != 0 {
+				t.Fatalf("bot request spent %d metered calls headers=%v", paid.Load(), headers)
+			}
+			if out.Code == http.StatusOK {
+				t.Fatalf("bot request served after suppressing paid fallback: %d", out.Code)
+			}
+		}
+	})
+
+	t.Run("scoped listener denyPaidFallback blocks untagged traffic too", func(t *testing.T) {
+		s, paid := paidFallbackFixture(t, false)
+		sc := scopedListenerDefinition{Listen: "127.0.0.1:48106", AccountPool: "automation", Usage: "automation", DenyPaidFallback: true}
+		out := scopedRequest(s, sc, "/v1/messages", body, "127.0.0.1:5555", nil)
+		if paid.Load() != 0 {
+			t.Fatalf("scoped listener spent %d metered calls", paid.Load())
+		}
+		if out.Code == http.StatusOK {
+			t.Fatalf("untagged scoped request served after suppressing paid fallback: %d", out.Code)
 		}
 	})
 }

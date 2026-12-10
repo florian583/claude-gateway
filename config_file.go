@@ -43,6 +43,7 @@ type fileConfig struct {
 	Chains                 map[string]chainDefinition       `json:"chains"`
 	Aliases                map[string]string                `json:"aliases"`
 	ScopedListeners        []scopedListenerDefinition       `json:"scopedListeners,omitempty"`
+	DenyPaidFallbackForBots bool                            `json:"denyPaidFallbackForBots,omitempty"`
 }
 
 // scopedListenerDefinition pins every claude-subscription leg served on a
@@ -52,6 +53,9 @@ type scopedListenerDefinition struct {
 	Listen      string `json:"listen"`
 	AccountPool string `json:"accountPool"`
 	Usage       string `json:"usage,omitempty"`
+	// DenyPaidFallback suppresses every metered-billing leg on this listener,
+	// regardless of the request's paid-fallback allowances.
+	DenyPaidFallback bool `json:"denyPaidFallback,omitempty"`
 }
 type clientDefinition struct {
 	MenuModels  map[string]string `json:"menuModels,omitempty"`
@@ -454,6 +458,7 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 	cfg := config{Definition: &f, Listen: f.Listen, Providers: map[string]providerConfig{}, Models: map[string]modelConfig{}, Chains: map[string]routeChain{}}
 	cfg.AlsoListen = append([]string(nil), f.AlsoListen...)
 	cfg.ScopedListeners = append([]scopedListenerDefinition(nil), f.ScopedListeners...)
+	cfg.DenyPaidFallbackForBots = f.DenyPaidFallbackForBots
 	if f.RemoteClients != nil {
 		cfg.RemoteTokenFile = f.RemoteClients.TokenFile
 		cfg.RemoteListen = append([]string(nil), f.RemoteClients.Listen...)
