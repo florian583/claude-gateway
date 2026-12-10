@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 )
@@ -51,6 +52,37 @@ func markClaudeCredentialLoggedOut(profile claudeUsageProfile, fingerprint strin
 	if _, loaded := claudeLoggedOutCredentials.Swap(profile.CredentialsService, claudeLogoutRecord{fingerprint: fingerprint, checkedAt: time.Now()}); !loaded {
 		log.Printf("Claude account logged out profile=%q: no refresh, usage poll or request until its stored credential changes", profile.Name)
 	}
+}
+
+// isClaudeAccountOnHoldText reports whether an upstream error payload says the
+// Claude account itself is suspended rather than merely unauthenticated.
+func isClaudeAccountOnHoldText(text string) bool {
+	lowered := strings.ToLower(text)
+	return strings.Contains(lowered, "account_on_hold") || strings.Contains(lowered, "claude.ai/restricted")
+}
+
+// claudeAccountOnHoldError marks a usage-poll response that carried the
+// account-hold marker, so the caller can quarantine the profile at once.
+type claudeAccountOnHoldError struct{ status int }
+
+func (e *claudeAccountOnHoldError) Error() string {
+	return fmt.Sprintf("Claude account is on hold (usage endpoint status %d)", e.status)
+}
+
+// markClaudeAccountOnHold blocks a suspended account on the first response
+// carrying the hold marker, instead of waiting out the refresh-failure
+// quarantine. A later sign-in writes a different Keychain credential, whose
+// fingerprint no longer matches and clears the record on the next recheck.
+func markClaudeAccountOnHold(profile claudeUsageProfile, fingerprint string) {
+	if fingerprint == "" {
+		if raw, ok := claudeLastCredentialRead.Load(profile.CredentialsService); ok {
+			fingerprint = raw.(string)
+		}
+	}
+	if fingerprint == "" {
+		fingerprint = "on_hold"
+	}
+	markClaudeCredentialLoggedOut(profile, fingerprint)
 }
 
 func clearClaudeCredentialLogout(profile claudeUsageProfile, why string) {

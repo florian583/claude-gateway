@@ -14,6 +14,7 @@ type upstreamRateLimitError struct {
 	retryAt time.Time
 	reason  string
 	message string
+	headers http.Header
 }
 
 func (e *upstreamRateLimitError) Error() string {
@@ -66,5 +67,21 @@ func (s *proxyServer) rateLimitResponse(provider, runtime string, candidate mode
 			until = state.BlockedUntil
 		}
 	}
-	return &upstreamRateLimitError{retryAt: until, reason: reason}
+	return &upstreamRateLimitError{retryAt: until, reason: reason, headers: filterAnthropicRateLimitHeaders(headers)}
+}
+
+// filterAnthropicRateLimitHeaders keeps only the Anthropic ratelimit contract
+// headers for forwarding on a terminal 429; every other upstream header stays
+// internal so provider internals never leak to the client.
+func filterAnthropicRateLimitHeaders(headers http.Header) http.Header {
+	filtered := http.Header{}
+	for key, values := range headers {
+		if strings.HasPrefix(strings.ToLower(key), "anthropic-ratelimit-") {
+			filtered[key] = append([]string(nil), values...)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	return filtered
 }
