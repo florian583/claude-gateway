@@ -908,11 +908,12 @@ const (
 )
 
 type adaptiveState struct {
-	mu          sync.Mutex
-	refreshedAt time.Time
-	performance map[string]routePerformance
-	sticky      map[string]stickyRoute
-	requests    atomic.Uint64
+	mu               sync.Mutex
+	refreshedAt      time.Time
+	performance      map[string]routePerformance
+	sticky           map[string]stickyRoute
+	thinkingSanitize map[string]time.Time
+	requests         atomic.Uint64
 }
 
 type providerRuntimeState struct {
@@ -2074,8 +2075,9 @@ func newProxyServer(cfg config) (*proxyServer, error) {
 		transports:           sharedTransports,
 		metrics:              newMetricsStore(cfg.Metrics),
 		adaptive: adaptiveState{
-			performance: map[string]routePerformance{},
-			sticky:      map[string]stickyRoute{},
+			performance:      map[string]routePerformance{},
+			sticky:           map[string]stickyRoute{},
+			thinkingSanitize: map[string]time.Time{},
 		},
 		claudeUse: claudeUsageCache{
 			gate:       make(chan struct{}, 1),
@@ -3400,6 +3402,22 @@ func stripHistoricalThinking(payload map[string]any) {
 	payload["messages"] = filteredMessages
 }
 
+func stripHistoricalThinkingBody(body []byte) ([]byte, bool) {
+	var fresh map[string]any
+	if err := json.Unmarshal(body, &fresh); err != nil || fresh == nil {
+		return nil, false
+	}
+	if detectThinkingHistory(fresh) == thinkingHistoryNone {
+		return nil, false
+	}
+	stripHistoricalThinking(fresh)
+	encoded, err := json.Marshal(fresh)
+	if err != nil {
+		return nil, false
+	}
+	return encoded, true
+}
+
 func (s *proxyServer) rankCandidates(selected modelConfig, candidates []modelConfig) []modelConfig {
 	return s.rankCandidatesForRequest(selected, candidates, selected.Requested, true, thinkingHistoryNone, taskRouteHint{})
 }
@@ -3553,6 +3571,11 @@ func (s *proxyServer) rankCandidatesForRequest(selected modelConfig, candidates 
 		for key, route := range s.adaptive.sticky {
 			if !route.FamilyUntil.IsZero() && now.After(route.FamilyUntil) && now.After(route.Until) {
 				delete(s.adaptive.sticky, key)
+			}
+		}
+		for key, until := range s.adaptive.thinkingSanitize {
+			if !now.Before(until) {
+				delete(s.adaptive.thinkingSanitize, key)
 			}
 		}
 		s.adaptive.mu.Unlock()
@@ -7001,6 +7024,35 @@ func (s *proxyServer) conversationFamily(stickyKey string) string {
 	return sticky.Family
 }
 
+const thinkingSanitizeConversationTTL = 24 * time.Hour
+
+func (s *proxyServer) markConversationThinkingSanitize(stickyKey string) {
+	if stickyKey == "" {
+		return
+	}
+	s.adaptive.mu.Lock()
+	if s.adaptive.thinkingSanitize == nil {
+		s.adaptive.thinkingSanitize = map[string]time.Time{}
+	}
+	s.adaptive.thinkingSanitize[stickyKey] = time.Now().Add(thinkingSanitizeConversationTTL)
+	s.adaptive.mu.Unlock()
+}
+
+func (s *proxyServer) conversationThinkingSanitize(stickyKey string) bool {
+	if stickyKey == "" {
+		return false
+	}
+	now := time.Now()
+	s.adaptive.mu.Lock()
+	until, ok := s.adaptive.thinkingSanitize[stickyKey]
+	if ok && !now.Before(until) {
+		delete(s.adaptive.thinkingSanitize, stickyKey)
+		ok = false
+	}
+	s.adaptive.mu.Unlock()
+	return ok
+}
+
 func (s *proxyServer) claudeUsageStatus() map[string]any {
 	if s.cfg.Definition != nil {
 		return s.configuredClaudeUsageStatus()
@@ -8182,6 +8234,7 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 	}
 	history := detectThinkingHistory(payload)
 	stickyKey := routingStickyKey(selected, payload)
+	sanitizeConversationThinking := !countTokens && s.conversationThinkingSanitize(stickyKey)
 	if family := s.explicitConversationFamily(selected); !countTokens && family != "" {
 		s.forceConversationFamily(stickyKey, family)
 	} else if history == thinkingHistoryNone && s.conversationFamily(stickyKey) == "" {
@@ -8277,6 +8330,8 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 	// the same host only burn chain budget the fallback could use.
 	upstreamChainDeadlineFailures := map[string]int{}
 	authRefreshRetried := map[int]bool{}
+	thinkingSignatureRetried := map[int]bool{}
+	thinkingSanitizedBodies := map[int][]byte{}
 	singleLegTransportRetried := false
 	emptyRigRetries := 0
 	// Tracks a Claude leg refused locally by the requireClaudeCLI pool guard:
@@ -8560,7 +8615,13 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 			candidateBody, candidatePayload = textOnlyBody, textOnlyPayload
 			log.Printf("image fallback request=%s provider=%s upstream=%q images replaced with text notes", trace.ID, providerName, candidate.Upstream)
 		}
-		attemptBody, err := s.buildAttemptBody(candidateBody, candidatePayload, candidate, providerName, r.URL.Path, accountAttempt.profile)
+		var attemptBody []byte
+		var err error
+		if sanitized, ok := thinkingSanitizedBodies[i]; ok {
+			attemptBody = sanitized
+		} else {
+			attemptBody, err = s.buildAttemptBody(candidateBody, candidatePayload, candidate, providerName, r.URL.Path, accountAttempt.profile)
+		}
 		transformMS := time.Since(transformStarted).Milliseconds()
 		if err != nil {
 			releaseCircuitProbe(circuitProbe)
@@ -8571,6 +8632,11 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 				continue
 			}
 			return upstreamResponse{}, err
+		}
+		if !countTokens && sanitizeConversationThinking {
+			if stripped, changed := stripHistoricalThinkingBody(attemptBody); changed {
+				attemptBody = stripped
+			}
 		}
 		attemptMaximum, reserveForLater := s.remainingAttemptHeaderBudget(trace, attempts, i, providerName)
 		if attemptMaximum <= 0 {
@@ -9092,6 +9158,20 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 			execution.ResponseReadError = readErr != nil
 			_ = resp.Body.Close()
 			if readErr == nil && thinkingSignatureMismatchBody(errorBody) {
+				if !countTokens && !thinkingSignatureRetried[i] {
+					if sanitized, changed := stripHistoricalThinkingBody(attemptBody); changed {
+						thinkingSignatureRetried[i] = true
+						thinkingSanitizedBodies[i] = sanitized
+						s.markConversationThinkingSanitize(stickyKey)
+						sanitizeConversationThinking = true
+						s.recordAttempt(trace, selected, candidate, i, attemptStarted, resp.StatusCode, true, "thinking_signature_mismatch")
+						lastStatus = resp.StatusCode
+						lastBody = errorBody
+						log.Printf("provider thinking signature retry request=%s model=%q provider=%s upstream=%q status=%d", trace.ID, candidate.Requested, providerName, candidate.Upstream, resp.StatusCode)
+						i--
+						continue
+					}
+				}
 				// Opaque thinking signatures are bound to the provider that made
 				// them. This is route compatibility, not provider instability.
 				s.recordAttempt(trace, selected, candidate, i, attemptStarted, resp.StatusCode, true, "thinking_signature_mismatch")
