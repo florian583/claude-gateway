@@ -3078,6 +3078,72 @@ func TestThinkingSignatureMismatchFallsBackWithoutQuarantine(t *testing.T) {
 	}
 }
 
+func TestThinkingSignatureMismatchRetriesSameProviderWithoutThinking(t *testing.T) {
+	primaryCalls := 0
+	primarySawThinking := []bool{}
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryCalls++
+		requestBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read primary request: %v", err)
+		}
+		primarySawThinking = append(primarySawThinking, strings.Contains(string(requestBody), `"type":"thinking"`))
+		if primaryCalls == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"Invalid signature in thinking block"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"type":"message","content":[{"type":"text","text":"ok"}]}`))
+	}))
+	defer primary.Close()
+	fallbackCalls := 0
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackCalls++
+		_, _ = w.Write([]byte(`{"type":"message"}`))
+	}))
+	defer fallback.Close()
+	server, err := newProxyServer(config{
+		DefaultProvider: "anthropic",
+		Providers: map[string]providerConfig{
+			"anthropic": {BaseURL: primary.URL},
+			"fallback":  {BaseURL: fallback.URL},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"model":"worker","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"foreign reasoning","signature":"` + strings.Repeat("Z", 256) + `"},{"type":"text","text":"prior answer"}]},{"role":"user","content":"continue"}]}`)
+	var payload map[string]any
+	_ = json.Unmarshal(body, &payload)
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+	response, err := server.doWithFallbacks(context.Background(), req, body, payload, modelConfig{Requested: "worker", Provider: "anthropic", Upstream: "claude", Fallbacks: []modelConfig{{Provider: "fallback", Upstream: "glm"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.resp.Body.Close()
+	if primaryCalls != 2 || fallbackCalls != 0 || response.providerName != "anthropic" {
+		t.Fatalf("calls primary=%d fallback=%d winner=%q", primaryCalls, fallbackCalls, response.providerName)
+	}
+	if len(primarySawThinking) != 2 || !primarySawThinking[0] || primarySawThinking[1] {
+		t.Fatalf("thinking presence by attempt = %#v, want [true false]", primarySawThinking)
+	}
+
+	secondPayload := map[string]any{}
+	_ = json.Unmarshal(body, &secondPayload)
+	secondReq := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+	secondResponse, err := server.doWithFallbacks(context.Background(), secondReq, body, secondPayload, modelConfig{Requested: "worker", Provider: "anthropic", Upstream: "claude", Fallbacks: []modelConfig{{Provider: "fallback", Upstream: "glm"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = secondResponse.resp.Body.Close()
+	if primaryCalls != 3 || fallbackCalls != 0 || secondResponse.providerName != "anthropic" {
+		t.Fatalf("second calls primary=%d fallback=%d winner=%q", primaryCalls, fallbackCalls, secondResponse.providerName)
+	}
+	if len(primarySawThinking) != 3 || primarySawThinking[2] {
+		t.Fatalf("thinking presence after signature retry = %#v, want third attempt sanitized", primarySawThinking)
+	}
+}
+
 func TestAdaptiveWorkerCanPreferFasterDeepSeekOverGLMQualityBonus(t *testing.T) {
 	server := &proxyServer{
 		cfg: config{AdaptiveRouting: adaptiveRoutingConfig{
