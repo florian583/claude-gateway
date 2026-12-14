@@ -56,6 +56,7 @@ type config struct {
 	AdaptiveRouting         adaptiveRoutingConfig      `json:"adaptiveRouting"`
 	Classifier              *classifierConfig          `json:"-"`
 	Quarantine              providerQuarantineConfig   `json:"providerQuarantine"`
+	EgressGuard             egressGuardConfig          `json:"egressGuard"`
 }
 
 // familyRule matches a requested model name by case-insensitive substring
@@ -1214,6 +1215,7 @@ type proxyServer struct {
 	kimiOAuth                  map[string]*kimiOAuthManager
 	remoteToken                string
 	remoteListenPorts          map[string]bool
+	egressGuard                *egressGuard
 }
 
 func main() {
@@ -1293,6 +1295,8 @@ func serve(cfg config) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	server.egressGuard.start()
+	defer server.egressGuard.stop()
 	go server.monitorOllamaUsage(ctx)
 	go server.monitorClineUsage(ctx)
 	go server.monitorProfileCredentials(ctx)
@@ -1986,6 +1990,7 @@ func newProxyServer(cfg config) (*proxyServer, error) {
 	// one transport, so fallback legs that differ only in requestOverrides
 	// (the vercel-* family) reuse warm connections instead of keeping six
 	// separate idle pools to one host.
+	egressGuard := newEgressGuard(cfg.EgressGuard)
 	transports := map[string]*http.Transport{}
 	for name, provider := range cfg.Providers {
 		if provider.BaseURL == "" {
@@ -2020,6 +2025,10 @@ func newProxyServer(cfg config) (*proxyServer, error) {
 			headerTimeout = 0
 		}
 		transportKey := parsed.Scheme + "|" + parsed.Host + "|" + headerTimeout.String()
+		if egressGuard.protects(name) {
+			// A protected provider never shares its pool with an unguarded one.
+			transportKey += "|egress-guard"
+		}
 		transport, ok := transports[transportKey]
 		if !ok {
 			transport = http.DefaultTransport.(*http.Transport).Clone()
@@ -2043,6 +2052,10 @@ func newProxyServer(cfg config) (*proxyServer, error) {
 			transport.ResponseHeaderTimeout = headerTimeout
 			transports[transportKey] = transport
 		}
+		if egressGuard.protects(name) {
+			transport.DialContext = egressGuard.dialContext
+			egressGuard.registerTransport(transport)
+		}
 		clients[name] = &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
 
@@ -2062,6 +2075,10 @@ func newProxyServer(cfg config) (*proxyServer, error) {
 		if baseTransport, ok := baseClient.Transport.(*http.Transport); ok {
 			for _, profile := range configuredClaudeCredentialProfiles(cfg.ClaudeUsage) {
 				transport := baseTransport.Clone()
+				if egressGuard.protects(cfg.ClaudeUsage.Provider) {
+					transport.DialContext = egressGuard.dialContext
+					egressGuard.registerTransport(transport)
+				}
 				claudeProfileClients[profile.Name] = &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 				sharedTransports = append(sharedTransports, transport)
 			}
@@ -2097,6 +2114,7 @@ func newProxyServer(cfg config) (*proxyServer, error) {
 		events:                     newEventLog(filepath.Join(refreshDir, "events.jsonl")),
 		usageHistory:               newUsageHistoryLog(filepath.Join(refreshDir, "usage-history.jsonl")),
 		kimiOAuth:                  kimiOAuth,
+		egressGuard:                egressGuard,
 	}
 	if server.metrics != nil {
 		server.metrics.rollup = newRollupStore(filepath.Join(refreshDir, "rollups"))
@@ -4407,7 +4425,8 @@ func (s *proxyServer) status(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"pid": os.Getpid(), "sourceHash": buildSourceHash,
 		"configHash": s.cfg.SourceHash, "activeRequests": s.activeRequests.Load(), "draining": s.draining.Load(),
-		"upstreamConcurrency": s.passiveConcurrency.snapshot(), "metricsPersistenceDropped": s.metrics.persistenceDropped(), "paidBudgets": s.paidBudgetStatus()})
+		"upstreamConcurrency": s.passiveConcurrency.snapshot(), "metricsPersistenceDropped": s.metrics.persistenceDropped(), "paidBudgets": s.paidBudgetStatus(),
+		"egressGuard": s.egressGuard.status()})
 }
 
 // quota exposes only quota metadata on the loopback proxy; credentials remain
@@ -4948,6 +4967,10 @@ func (s *proxyServer) monitorClaudeOAuthRefresh(ctx context.Context) {
 	interval := time.Duration(s.cfg.ClaudeUsage.OAuthRefreshInterval) * time.Second
 	timeout := time.Duration(s.cfg.ClaudeUsage.OAuthRefreshTimeout) * time.Second
 	run := func() {
+		if err := s.egressGuard.check(s.cfg.ClaudeUsage.Provider); err != nil {
+			log.Printf("Claude OAuth scheduled refresh skipped: %v", err)
+			return
+		}
 		started := time.Now()
 		refreshCtx, cancel := context.WithTimeout(ctx, timeout)
 		runErr := s.claudeScheduledRunner(refreshCtx)
@@ -5047,6 +5070,13 @@ func (s *proxyServer) triggerClaudeOAuthRefreshWithReason(profile claudeUsagePro
 		defer cancel()
 		ctx = context.WithValue(ctx, claudeRefreshReasonKey{}, reason)
 		if err := s.claudeRefreshRunner(ctx, profile); err != nil {
+			var egressErr *egressUnverifiedError
+			if errors.As(err, &egressErr) {
+				// Guard-blocked refresh is not a credential failure: skip the
+				// spawn and the failure/quarantine accounting alike.
+				log.Printf("Claude OAuth refresh helper profile=%q skipped: %v", profile.Name, err)
+				return
+			}
 			if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 				s.noteClaudeCredentialRefreshResult(profile, false, started)
 				clearClaudeProfileOAuthToken(profile)
@@ -6516,6 +6546,9 @@ func claudeTokenKey(auth string) string {
 }
 
 func (s *proxyServer) fetchClaudeUsageSnapshot(ctx context.Context, auth, profile string) (claudeUsageSnapshot, error) {
+	if err := s.egressGuard.check(s.cfg.ClaudeUsage.Provider); err != nil {
+		return claudeUsageSnapshot{}, err
+	}
 	release, err := s.admitClaudeUsageFetch(ctx)
 	if err != nil {
 		return claudeUsageSnapshot{}, err
@@ -7517,6 +7550,13 @@ func (s *proxyServer) proxy(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusGatewayTimeout, "api_error", "Model route exceeded its request deadline")
 			return
 		}
+		var egressErr *egressUnverifiedError
+		if errors.As(err, &egressErr) {
+			w.Header().Set("X-Gateway-Egress-Reason", egressErr.reason)
+			s.recordRequestTerminal(requestID, r, selectedModel, http.StatusServiceUnavailable, "egress_"+egressErr.reason, requestStarted)
+			writeAPIError(w, http.StatusServiceUnavailable, "EGRESS_UNVERIFIED", egressErr.Error())
+			return
+		}
 		if rig, _ := r.Context().Value(rigEndpointContextKey{}).(bool); rig {
 			var headerTimeout *responseHeaderTimeoutError
 			if errors.As(err, &headerTimeout) {
@@ -7736,6 +7776,13 @@ func (s *proxyServer) tryUpstreamCountTokens(w http.ResponseWriter, r *http.Requ
 	started := time.Now()
 	resp, err := s.doUpstreamWithHeaderBudgetLimit(countCtx, countRequest, countBody, selected, 5*time.Second)
 	if err != nil {
+		var egressErr *egressUnverifiedError
+		if errors.As(err, &egressErr) {
+			w.Header().Set("X-Gateway-Egress-Reason", egressErr.reason)
+			s.recordRequestTerminal(proxyRequestID(r), r, selected, http.StatusServiceUnavailable, "egress_"+egressErr.reason, started)
+			writeAPIError(w, http.StatusServiceUnavailable, "EGRESS_UNVERIFIED", egressErr.Error())
+			return true
+		}
 		log.Printf("count_tokens upstream failed model=%q error=%v; using local estimate", selected.Requested, err)
 		return false
 	}
@@ -8732,6 +8779,13 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 			releaseQuota()
 			releaseRoute()
 			releaseCircuitProbe(circuitProbe)
+			var egressErr *egressUnverifiedError
+			if errors.As(err, &egressErr) {
+				// Egress is unverified for this protected provider: fail closed,
+				// never silently retry or fall back to another route.
+				s.recordAttempt(trace, selected, candidate, i, attemptStarted, 0, false, "egress_"+egressErr.reason)
+				return upstreamResponse{}, egressErr
+			}
 			var budgetErr *upstreamRateLimitError
 			if errors.As(err, &budgetErr) && (budgetErr.reason == "paid_budget_exhausted" || budgetErr.reason == "paid_budget_unavailable") {
 				s.recordAttempt(trace, selected, candidate, i, attemptStarted, 0, false, budgetErr.reason)
@@ -9340,10 +9394,14 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 
 func (s *proxyServer) doUpstream(ctx context.Context, r *http.Request, body []byte, selectedModel modelConfig) (*http.Response, error) {
 	providerName := firstNonEmpty(selectedModel.Provider, s.cfg.DefaultProvider)
+	if err := s.egressGuard.check(providerName); err != nil {
+		return nil, err
+	}
+	ctx, untrack := s.egressGuard.trackContext(ctx, providerName)
 	provider := s.cfg.Providers[providerName]
 	providerURL, ok := s.providers[providerName]
 	if !ok {
-		return nil, fmt.Errorf("unknown provider %q", providerName)
+		return s.egressGuard.finishAttempt(nil, fmt.Errorf("unknown provider %q", providerName), untrack)
 	}
 	if s.cfg.Logging.DebugRequests {
 		log.Printf(
@@ -9383,7 +9441,7 @@ func (s *proxyServer) doUpstream(ctx context.Context, r *http.Request, body []by
 	}
 	upstreamReq, err := http.NewRequestWithContext(ctx, r.Method, upstreamURL.String(), bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return s.egressGuard.finishAttempt(nil, err, untrack)
 	}
 	copyHeaders(upstreamReq.Header, r.Header)
 	stripUsageHeaders(upstreamReq.Header)
@@ -9402,7 +9460,7 @@ func (s *proxyServer) doUpstream(ctx context.Context, r *http.Request, body []by
 	if providerName == s.cfg.ClaudeUsage.Provider {
 		auth, err := s.claudeOAuthBearer(ctx, r)
 		if err != nil {
-			return nil, wrapClaudeSubscriptionAuthErr(err)
+			return s.egressGuard.finishAttempt(nil, wrapClaudeSubscriptionAuthErr(err), untrack)
 		}
 		// Never let a saved Anthropic API key win over subscription OAuth.
 		upstreamReq.Header.Del("x-api-key")
@@ -9414,7 +9472,7 @@ func (s *proxyServer) doUpstream(ctx context.Context, r *http.Request, body []by
 		}
 	}
 	if err := s.applyProviderHeadersContext(ctx, providerName, upstreamReq.Header); err != nil {
-		return nil, err
+		return s.egressGuard.finishAttempt(nil, err, untrack)
 	}
 	upstreamReq.Header.Del("x-opencode-session")
 	if provider.Variant == "opencode-go" {
@@ -9425,43 +9483,36 @@ func (s *proxyServer) doUpstream(ctx context.Context, r *http.Request, body []by
 	}
 	client, ok := s.upstreamClient(providerName, r)
 	if !ok {
-		return nil, fmt.Errorf("provider %q has no HTTP client", providerName)
+		return s.egressGuard.finishAttempt(nil, fmt.Errorf("provider %q has no HTTP client", providerName), untrack)
 	}
 	resp, err := client.Do(upstreamReq)
-	if err != nil || resp.StatusCode != http.StatusUnauthorized || provider.AuthMode != "kimi-code-oauth" {
-		return resp, err
-	}
-
-	if upstreamReq.GetBody == nil {
-		return resp, nil
-	}
-	failedToken := strings.TrimPrefix(upstreamReq.Header.Get("Authorization"), "Bearer ")
-	var refreshedToken string
-	var refreshErr error
-	if provider.AuthMode == "kimi-code-oauth" {
+	if err == nil && resp != nil && resp.StatusCode == http.StatusUnauthorized && provider.AuthMode == "kimi-code-oauth" && upstreamReq.GetBody != nil {
+		failedToken := strings.TrimPrefix(upstreamReq.Header.Get("Authorization"), "Bearer ")
+		var refreshedToken string
+		var refreshErr error
 		manager := s.kimiOAuth[providerName]
-		if manager == nil {
-			return resp, nil
+		if manager != nil {
+			refreshedToken, refreshErr = manager.refreshAfterUnauthorized(ctx, failedToken)
 		}
-		refreshedToken, refreshErr = manager.refreshAfterUnauthorized(ctx, failedToken)
+		switch {
+		case manager == nil:
+		case refreshErr != nil:
+			log.Printf("provider=%s subscription OAuth refresh after 401 unavailable", providerName)
+		default:
+			retryBody, bodyErr := upstreamReq.GetBody()
+			if bodyErr == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
+				_ = resp.Body.Close()
+				retryReq := upstreamReq.Clone(ctx)
+				retryReq.Body = retryBody
+				retryReq.Header = upstreamReq.Header.Clone()
+				retryReq.Header.Set("Authorization", "Bearer "+refreshedToken)
+				log.Printf("provider=%s retrying once after subscription OAuth token refresh", providerName)
+				resp, err = client.Do(retryReq)
+			}
+		}
 	}
-	if refreshErr != nil {
-		log.Printf("provider=%s subscription OAuth refresh after 401 unavailable", providerName)
-		return resp, nil
-	}
-	retryBody, bodyErr := upstreamReq.GetBody()
-	if bodyErr != nil {
-		return resp, nil
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
-	_ = resp.Body.Close()
-
-	retryReq := upstreamReq.Clone(ctx)
-	retryReq.Body = retryBody
-	retryReq.Header = upstreamReq.Header.Clone()
-	retryReq.Header.Set("Authorization", "Bearer "+refreshedToken)
-	log.Printf("provider=%s retrying once after subscription OAuth token refresh", providerName)
-	return client.Do(retryReq)
+	return s.egressGuard.finishAttempt(resp, err, untrack)
 }
 
 func (s *proxyServer) upstreamClient(providerName string, r *http.Request) (*http.Client, bool) {

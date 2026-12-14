@@ -29,6 +29,7 @@ type fileConfig struct {
 	AlsoListen              []string                         `json:"alsoListen,omitempty"`
 	Normalize               normalizeConfig                  `json:"normalize,omitempty"`
 	AdaptiveRouting         *adaptiveRoutingConfig           `json:"adaptiveRouting,omitempty"`
+	EgressGuard             *egressGuardConfig               `json:"egressGuard,omitempty"`
 	Classifier              *classifierDefinition            `json:"classifier,omitempty"`
 	ProviderQuarantine      *providerQuarantineConfig        `json:"providerQuarantine,omitempty"`
 	StateDir                string                           `json:"stateDir"`
@@ -991,6 +992,27 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 			return config{}, e
 		}
 		cfg.Classifier = compiled
+	}
+	if f.EgressGuard != nil && f.EgressGuard.Enabled {
+		guard := *f.EgressGuard
+		if len(guard.ProtectedProviders) == 0 {
+			if cfg.ClaudeUsage.Provider != "" {
+				guard.ProtectedProviders = []string{cfg.ClaudeUsage.Provider}
+			} else {
+				guard.ProtectedProviders = []string{"anthropic"}
+			}
+		}
+		if len(guard.ProbeURLs) == 0 {
+			guard.ProbeURLs = []string{"https://cloudflare.com/cdn-cgi/trace", "https://1.1.1.1/cdn-cgi/trace"}
+		}
+		guard.ProbeIntervalSeconds = firstInt(guard.ProbeIntervalSeconds, 5)
+		guard.ProbeTimeoutSeconds = firstInt(guard.ProbeTimeoutSeconds, 3)
+		guard.MaxEvidenceAgeSeconds = firstInt(guard.MaxEvidenceAgeSeconds, 15)
+		guard.RecoverySuccesses = firstInt(guard.RecoverySuccesses, 2)
+		if e := validateEgressGuard(guard, cfg.Providers); e != nil {
+			return config{}, e
+		}
+		cfg.EgressGuard = guard
 	}
 	return normalizeRuntimeConfig(path, body, cfg)
 }
