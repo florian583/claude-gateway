@@ -350,8 +350,12 @@ func (g *egressGuard) probeOnce(ctx context.Context) {
 	g.observedIP = observed
 	g.verifiedAt = g.clock()
 	g.consecutiveSuccesses++
-	if g.state != egressStateHealthy && g.consecutiveSuccesses >= g.cfg.RecoverySuccesses {
-		g.transitionLocked(egressStateHealthy, "")
+	if g.state != egressStateHealthy {
+		if g.consecutiveSuccesses >= g.cfg.RecoverySuccesses {
+			g.transitionLocked(egressStateHealthy, "")
+		} else {
+			g.transitionLocked(egressStateVerifying, "recovering")
+		}
 	}
 }
 
