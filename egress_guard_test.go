@@ -252,6 +252,39 @@ func TestEgressGuardRequiresConsecutiveSuccessesThenAllows(t *testing.T) {
 	}
 }
 
+func TestEgressGuardRecoveringStateStillFailsClosed(t *testing.T) {
+	fx := newEgressFixture(t)
+	fx.makeHealthy(t)
+	fx.witnessBody.Store("ip=" + egressIPForeign + "\n")
+	fx.guard.probeOnce(context.Background())
+	assertEgressDenied(t, fx.post(t, "fable"), "unexpected_ip")
+
+	fx.witnessBody.Store("ip=" + egressIPAlpha + "\n")
+	fx.guard.probeOnce(context.Background())
+	err := fx.guard.check("anthropic")
+	denied, ok := err.(*egressUnverifiedError)
+	if !ok {
+		t.Fatalf("check error = %v, want egressUnverifiedError", err)
+	}
+	if denied.state != egressStateVerifying || denied.reason != "recovering" {
+		t.Fatalf("state=%s reason=%q, want VERIFYING recovering", denied.state, denied.reason)
+	}
+	if denied.observedIP != egressIPAlpha {
+		t.Fatalf("observedIP=%q, want approved %s", denied.observedIP, egressIPAlpha)
+	}
+	if recorder := fx.post(t, "fable"); recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d, want 503 while recovering", recorder.Code)
+	}
+	if fx.anthropicHits.Load() != 0 {
+		t.Fatalf("upstream hits=%d, want 0", fx.anthropicHits.Load())
+	}
+
+	fx.guard.probeOnce(context.Background())
+	if fx.guard.check("anthropic") != nil || fx.guard.currentState() != egressStateHealthy {
+		t.Fatalf("state=%s after 2 consecutive passes, want HEALTHY", fx.guard.currentState())
+	}
+}
+
 func TestEgressGuardAcceptsPlainTextAndSecondAllowlistedIP(t *testing.T) {
 	fx := newEgressFixture(t)
 	fx.witnessBody.Store(egressIPBeta + "\n")
