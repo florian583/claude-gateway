@@ -363,6 +363,11 @@ func (s *proxyServer) configuredClaudeUsageStatus() map[string]any {
 		}
 		entry["displayName"] = p.DisplayName
 		entry["refreshConfigured"] = len(p.RefreshCommand) > 0
+		if expiresAt, hoursLeft, soon, known := claudeProfileRefreshExpiry(p.CredentialsService, s.accountNow()); known {
+			entry["refreshTokenExpiresAt"] = expiresAt.UTC().Format(time.RFC3339)
+			entry["refreshTokenExpiresInHours"] = hoursLeft
+			entry["refreshTokenExpiringSoon"] = soon
+		}
 		eligibility := map[string]any{}
 		for name, m := range s.cfg.Definition.Models {
 			if m.Provider != s.cfg.ClaudeUsage.Provider || !containsString(s.cfg.Definition.AccountPools[m.AccountPool].Profiles, id) {
