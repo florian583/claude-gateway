@@ -4417,6 +4417,31 @@ func (s *proxyServer) health(w http.ResponseWriter, r *http.Request) {
 
 var buildSourceHash = "development"
 
+// expiringRefreshProfiles lists profile names whose cached refresh-grant
+// expiry is inside the 72h window. It reads only the in-memory credential
+// cache, never the Keychain.
+func (s *proxyServer) expiringRefreshProfiles() []string {
+	var names []string
+	if s.cfg.Definition != nil {
+		for id, p := range s.cfg.Definition.Profiles {
+			if _, _, soon, known := claudeProfileRefreshExpiry(p.CredentialsService, s.accountNow()); known && soon {
+				names = append(names, id)
+			}
+		}
+	} else {
+		for _, p := range s.configuredClaudeProfiles() {
+			if _, _, soon, known := claudeProfileRefreshExpiry(p.CredentialsService, s.accountNow()); known && soon {
+				names = append(names, p.Name)
+			}
+		}
+	}
+	sort.Strings(names)
+	if names == nil {
+		names = []string{}
+	}
+	return names
+}
+
 func (s *proxyServer) status(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.NotFound(w, r)
@@ -4426,7 +4451,7 @@ func (s *proxyServer) status(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"pid": os.Getpid(), "sourceHash": buildSourceHash,
 		"configHash": s.cfg.SourceHash, "activeRequests": s.activeRequests.Load(), "draining": s.draining.Load(),
 		"upstreamConcurrency": s.passiveConcurrency.snapshot(), "metricsPersistenceDropped": s.metrics.persistenceDropped(), "paidBudgets": s.paidBudgetStatus(),
-		"egressGuard": s.egressGuard.status()})
+		"egressGuard": s.egressGuard.status(), "expiringRefreshProfiles": s.expiringRefreshProfiles()})
 }
 
 // quota exposes only quota metadata on the loopback proxy; credentials remain
@@ -4801,9 +4826,10 @@ func claudeTokenKind(token string) string {
 }
 
 type cachedClaudeOAuthCredential struct {
-	token     string
-	fetchedAt time.Time
-	expiresAt time.Time
+	token            string
+	fetchedAt        time.Time
+	expiresAt        time.Time
+	refreshExpiresAt time.Time
 }
 
 var claudeOAuthCredentials sync.Map // Keychain service -> cachedClaudeOAuthCredential
@@ -4853,9 +4879,10 @@ func resolveClaudeProfileOAuthToken(ctx context.Context, profile claudeUsageProf
 	}
 	var credentials struct {
 		ClaudeAIOAuth struct {
-			AccessToken  string `json:"accessToken"`
-			RefreshToken string `json:"refreshToken"`
-			ExpiresAt    int64  `json:"expiresAt"`
+			AccessToken           string `json:"accessToken"`
+			RefreshToken          string `json:"refreshToken"`
+			ExpiresAt             int64  `json:"expiresAt"`
+			RefreshTokenExpiresAt int64  `json:"refreshTokenExpiresAt"`
 		} `json:"claudeAiOauth"`
 	}
 	if err := json.Unmarshal(output, &credentials); err != nil {
@@ -4870,7 +4897,15 @@ func resolveClaudeProfileOAuthToken(ctx context.Context, profile claudeUsageProf
 			expiresAt = time.Unix(epoch, 0)
 		}
 	}
-	cached := cachedClaudeOAuthCredential{token: token, fetchedAt: time.Now(), expiresAt: expiresAt}
+	refreshExpiresAt := time.Time{}
+	if epoch := credentials.ClaudeAIOAuth.RefreshTokenExpiresAt; epoch > 0 {
+		if epoch > 1e12 {
+			refreshExpiresAt = time.UnixMilli(epoch)
+		} else {
+			refreshExpiresAt = time.Unix(epoch, 0)
+		}
+	}
+	cached := cachedClaudeOAuthCredential{token: token, fetchedAt: time.Now(), expiresAt: expiresAt, refreshExpiresAt: refreshExpiresAt}
 	usable := strings.HasPrefix(token, "sk-ant-oat") && cached.usable(time.Now())
 	if !usable && strings.TrimSpace(credentials.ClaudeAIOAuth.RefreshToken) == "" {
 		markClaudeCredentialLoggedOut(profile, fingerprint)
@@ -4884,6 +4919,25 @@ func resolveClaudeProfileOAuthToken(ctx context.Context, profile claudeUsageProf
 		return "", errors.New("Claude subscription auth: credential expired; refresh required")
 	}
 	return token, nil
+}
+
+// claudeProfileRefreshExpiry reads only the already-populated in-memory
+// credential cache: /routing and /status must never trigger a Keychain read.
+func claudeProfileRefreshExpiry(service string, now time.Time) (expiresAt time.Time, hoursLeft float64, expiringSoon bool, known bool) {
+	if service == "" {
+		return time.Time{}, 0, false, false
+	}
+	raw, ok := claudeOAuthCredentials.Load(service)
+	if !ok {
+		return time.Time{}, 0, false, false
+	}
+	cached := raw.(cachedClaudeOAuthCredential)
+	if cached.refreshExpiresAt.IsZero() {
+		return time.Time{}, 0, false, false
+	}
+	hoursLeft = math.Round(cached.refreshExpiresAt.Sub(now).Hours()*10) / 10
+	expiringSoon = cached.refreshExpiresAt.Sub(now) <= 72*time.Hour
+	return cached.refreshExpiresAt, hoursLeft, expiringSoon, true
 }
 
 func clearClaudeProfileOAuthToken(profile claudeUsageProfile) {
@@ -7110,6 +7164,17 @@ func (s *proxyServer) claudeUsageStatus() map[string]any {
 		entry["fableEligible"] = entry["routingEligible"] == true && !fableBlocked
 		entry["fableBlockReason"], entry["fableBlockedUntil"] = fableState.Reason, fableState.BlockedUntil
 		profiles[name] = entry
+	}
+	for _, profile := range s.configuredClaudeProfiles() {
+		entry, ok := profiles[profile.Name].(map[string]any)
+		if !ok || profile.CredentialsService == "" {
+			continue
+		}
+		if expiresAt, hoursLeft, soon, known := claudeProfileRefreshExpiry(profile.CredentialsService, s.accountNow()); known {
+			entry["refreshTokenExpiresAt"] = expiresAt.UTC().Format(time.RFC3339)
+			entry["refreshTokenExpiresInHours"] = hoursLeft
+			entry["refreshTokenExpiringSoon"] = soon
+		}
 	}
 	return map[string]any{
 		"enabled": policy.Provider != "", "provider": policy.Provider,
