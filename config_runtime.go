@@ -392,6 +392,9 @@ const (
 type claudeRefreshReasonKey struct{}
 
 func (s *proxyServer) refreshProfileCredentials(ctx context.Context, profile claudeUsageProfile) error {
+	if err := s.egressGuard.check(s.cfg.ClaudeUsage.Provider); err != nil {
+		return err
+	}
 	if s.cfg.Definition == nil {
 		return errors.New("no configured refresh command")
 	}
