@@ -246,6 +246,19 @@ func approvedRigOpusSonnetFallback(requested, alias string, route modelConfig, p
 	return ok && provider.Variant == "claude-subscription" && provider.Billing == "subscription"
 }
 
+func rigRouteUsesOnlyClaudeSubscription(route modelConfig, providers map[string]providerConfig) bool {
+	provider, ok := providers[route.Provider]
+	if !ok || provider.Variant != "claude-subscription" || provider.Billing != "subscription" {
+		return false
+	}
+	for _, fallback := range route.Fallbacks {
+		if !rigRouteUsesOnlyClaudeSubscription(fallback, providers) {
+			return false
+		}
+	}
+	return true
+}
+
 func configFilePath() (string, error) {
 	p := os.Getenv("CLAUDE_PROXY_CONFIG")
 	if p == "" {
@@ -435,8 +448,8 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 		if err != nil || parseErr != nil || n < 1 || n > 65535 || net.ParseIP(h) == nil || (!net.ParseIP(h).IsLoopback() && !f.AllowNonLoopbackListen) || seenListeners[sc.Listen] || sc.Listen == f.RigListen {
 			return config{}, errors.New("scopedListeners.listen requires unique literal loopback addresses and nonzero ports")
 		}
-		if sc.Rig && (!net.ParseIP(h).IsLoopback() || len(f.RigModels) == 0) {
-			return config{}, fmt.Errorf("scopedListeners %s with rig requires a loopback address and rigModels", sc.Listen)
+		if sc.Rig && (!net.ParseIP(h).IsLoopback() || len(f.RigModels) == 0 || sc.Usage == "") {
+			return config{}, fmt.Errorf("scopedListeners %s with rig requires a loopback address, rigModels, and usage", sc.Listen)
 		}
 		seenListeners[sc.Listen] = true
 		if sc.AccountPool == "" {
@@ -985,6 +998,9 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 		m, ok := cfg.Models[alias]
 		if !validID(requested) || !ok || (len(m.Fallbacks) != 0 && !approvedRigOpusSonnetFallback(requested, alias, m, cfg.Providers)) || m.RequestTimeoutMS <= 0 || m.FirstContentTimeoutMS <= 0 {
 			return config{}, fmt.Errorf("rig model %s requires a single-model route or the approved Opus-to-Sonnet fallback with response deadlines", requested)
+		}
+		if hasScopedRigListener(f.ScopedListeners) && !rigRouteUsesOnlyClaudeSubscription(m, cfg.Providers) {
+			return config{}, fmt.Errorf("rig model %s on a scoped rig listener requires Claude subscription legs only", requested)
 		}
 	}
 	if f.RigListen != "" {

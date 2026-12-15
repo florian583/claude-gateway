@@ -1254,13 +1254,9 @@ func serve(cfg config) error {
 		addresses = append(addresses, cfg.RigListen)
 	}
 	for _, sc := range cfg.ScopedListeners {
-		scopedHandler := server.scopedHandler(sc)
-		if sc.Rig {
-			scopedHandler = server.scopedRigHandler(sc)
-		}
 		servers = append(servers, &http.Server{
 			Addr:              sc.Listen,
-			Handler:           scopedHandler,
+			Handler:           server.scopedListenerHandler(sc),
 			ReadHeaderTimeout: 30 * time.Second,
 		})
 	}
@@ -1384,6 +1380,13 @@ func scopeModelToAccountPool(selected modelConfig, scopedPool string, stickySeco
 		selected.Fallbacks = legs
 	}
 	return selected
+}
+
+func (s *proxyServer) scopedListenerHandler(sc scopedListenerDefinition) http.Handler {
+	if sc.Rig {
+		return s.scopedRigHandler(sc)
+	}
+	return s.scopedHandler(sc)
 }
 
 // scopedHandler serves the full model/chain surface of the proxy on a
