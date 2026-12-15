@@ -1254,9 +1254,13 @@ func serve(cfg config) error {
 		addresses = append(addresses, cfg.RigListen)
 	}
 	for _, sc := range cfg.ScopedListeners {
+		scopedHandler := server.scopedHandler(sc)
+		if sc.Rig {
+			scopedHandler = server.scopedRigHandler(sc)
+		}
 		servers = append(servers, &http.Server{
 			Addr:              sc.Listen,
-			Handler:           server.scopedHandler(sc),
+			Handler:           scopedHandler,
 			ReadHeaderTimeout: 30 * time.Second,
 		})
 	}
@@ -1291,7 +1295,7 @@ func serve(cfg config) error {
 		log.Printf("anthropic proxy listening for remote clients on %s", extra)
 	}
 	for _, sc := range cfg.ScopedListeners {
-		log.Printf("anthropic proxy listening for scoped pool=%q usage=%q on %s", sc.AccountPool, firstNonEmpty(sc.Usage, sc.AccountPool), sc.Listen)
+		log.Printf("anthropic proxy listening for scoped pool=%q usage=%q rig=%t on %s", sc.AccountPool, firstNonEmpty(sc.Usage, sc.AccountPool), sc.Rig, sc.Listen)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -1441,13 +1445,32 @@ func (s *proxyServer) handler() http.Handler {
 }
 
 func (s *proxyServer) rigHandler() http.Handler {
+	return s.rigHandlerFor("rig", nil)
+}
+
+// scopedRigHandler serves the rig endpoint on a scoped listener: the rig
+// surface (rigModels only) with every claude-subscription leg confined to
+// sc.AccountPool and metered legs denied when sc.DenyPaidFallback is set. The
+// listener is loopback-only, so it carries no remote-client guard, like the
+// plain rig listener.
+func (s *proxyServer) scopedRigHandler(sc scopedListenerDefinition) http.Handler {
+	return s.rigHandlerFor(firstNonEmpty(sc.Usage, sc.AccountPool), func(ctx context.Context) context.Context {
+		ctx = context.WithValue(ctx, listenerAccountPoolContextKey{}, sc.AccountPool)
+		if sc.DenyPaidFallback {
+			ctx = context.WithValue(ctx, listenerDenyPaidFallbackContextKey{}, true)
+		}
+		return ctx
+	})
+}
+
+func (s *proxyServer) rigHandlerFor(usage string, scope func(context.Context) context.Context) http.Handler {
 	handler := s.handler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if len(s.cfg.RigModels) == 0 {
 			writeAPIError(w, http.StatusNotFound, "invalid_request_error", "rig endpoint is not configured")
 			return
 		}
-		w.Header().Set("X-Proxy-Usage", "rig")
+		w.Header().Set("X-Proxy-Usage", usage)
 		if r.Method == http.MethodGet && r.URL.Path == "/health" {
 			s.health(w, r)
 			return
@@ -1458,14 +1481,18 @@ func (s *proxyServer) rigHandler() http.Handler {
 				models[requested] = s.cfg.Models[alias]
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"usage": "rig", "models": models})
+			_ = json.NewEncoder(w).Encode(map[string]any{"usage": usage, "models": models})
 			return
 		}
 		if r.Method != http.MethodPost || (r.URL.Path != "/v1/messages" && r.URL.Path != "/v1/messages/count_tokens") {
 			writeAPIError(w, http.StatusNotFound, "invalid_request_error", "unsupported rig endpoint")
 			return
 		}
-		handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), rigEndpointContextKey{}, true)))
+		ctx := context.WithValue(r.Context(), rigEndpointContextKey{}, true)
+		if scope != nil {
+			ctx = scope(ctx)
+		}
+		handler.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 

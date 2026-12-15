@@ -57,7 +57,21 @@ type scopedListenerDefinition struct {
 	// DenyPaidFallback suppresses every metered-billing leg on this listener,
 	// regardless of the request's paid-fallback allowances.
 	DenyPaidFallback bool `json:"denyPaidFallback,omitempty"`
+	// Rig serves the exact-model rig endpoint (rigModels only) on this listener
+	// instead of the normal model surface, with every claude-subscription leg
+	// confined to AccountPool. The address must be a literal loopback address.
+	Rig bool `json:"rig,omitempty"`
 }
+
+func hasScopedRigListener(listeners []scopedListenerDefinition) bool {
+	for _, sc := range listeners {
+		if sc.Rig {
+			return true
+		}
+	}
+	return false
+}
+
 type clientDefinition struct {
 	MenuModels  map[string]string `json:"menuModels,omitempty"`
 	Command     []string          `json:"command"`
@@ -420,6 +434,9 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 		n, parseErr := strconv.Atoi(p)
 		if err != nil || parseErr != nil || n < 1 || n > 65535 || net.ParseIP(h) == nil || (!net.ParseIP(h).IsLoopback() && !f.AllowNonLoopbackListen) || seenListeners[sc.Listen] || sc.Listen == f.RigListen {
 			return config{}, errors.New("scopedListeners.listen requires unique literal loopback addresses and nonzero ports")
+		}
+		if sc.Rig && (!net.ParseIP(h).IsLoopback() || len(f.RigModels) == 0) {
+			return config{}, fmt.Errorf("scopedListeners %s with rig requires a loopback address and rigModels", sc.Listen)
 		}
 		seenListeners[sc.Listen] = true
 		if sc.AccountPool == "" {
@@ -976,7 +993,7 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 		if err != nil || parseErr != nil || n < 1 || n > 65535 || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() || seenListeners[f.RigListen] || len(f.RigModels) == 0 {
 			return config{}, errors.New("rigListen requires a unique loopback address, nonzero port, and rigModels")
 		}
-	} else if len(f.RigModels) > 0 {
+	} else if len(f.RigModels) > 0 && !hasScopedRigListener(f.ScopedListeners) {
 		return config{}, errors.New("rigModels requires a dedicated rigListen endpoint")
 	}
 	cfg.RigListen = f.RigListen
