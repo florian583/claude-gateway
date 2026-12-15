@@ -541,3 +541,83 @@ func TestEgressGuardMonitorLoopSettlesHealthy(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// pooledIdleTrackedConn registers a transport whose dial goes through the guard
+// and leaves one keep-alive trackedConn sitting in the idle pool.
+func pooledIdleTrackedConn(t *testing.T, guard *egressGuard, target *httptest.Server) *http.Transport {
+	t.Helper()
+	transport := &http.Transport{DialContext: guard.dialContext}
+	t.Cleanup(transport.CloseIdleConnections)
+	guard.registerTransport(transport)
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	resp, err := client.Get(target.URL)
+	if err != nil {
+		t.Fatalf("warm-up GET: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	guard.mu.Lock()
+	pooled := len(guard.conns)
+	guard.mu.Unlock()
+	if pooled != 1 {
+		t.Fatalf("tracked conns=%d, want 1 idle pooled conn", pooled)
+	}
+	return transport
+}
+
+func probeOnceWithTimeout(t *testing.T, guard *egressGuard) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		guard.probeOnce(context.Background())
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("probeOnce did not return within 2s: probable g.mu self-deadlock")
+	}
+}
+
+func TestEgressGuardApprovedExitChangeWithIdlePooledConnDoesNotDeadlock(t *testing.T) {
+	fx := newEgressFixture(t)
+	fx.makeHealthy(t)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(target.Close)
+	pooledIdleTrackedConn(t, fx.guard, target)
+
+	fx.witnessBody.Store("ip=" + egressIPBeta + "\n")
+	probeOnceWithTimeout(t, fx.guard)
+	if fx.guard.currentState() != egressStateHealthy || fx.guard.observedIPSnapshot() != egressIPBeta {
+		t.Fatalf("state=%s observed=%q, want HEALTHY at %s",
+			fx.guard.currentState(), fx.guard.observedIPSnapshot(), egressIPBeta)
+	}
+	client := &http.Client{Transport: &http.Transport{DialContext: fx.guard.dialContext}, Timeout: 5 * time.Second}
+	resp, err := client.Get(target.URL)
+	if err != nil {
+		t.Fatalf("follow-up GET after exit change: %v", err)
+	}
+	_ = resp.Body.Close()
+}
+
+func TestEgressGuardBlockTransitionWithIdlePooledConnDoesNotDeadlock(t *testing.T) {
+	fx := newEgressFixture(t)
+	fx.makeHealthy(t)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(target.Close)
+	pooledIdleTrackedConn(t, fx.guard, target)
+
+	fx.witnessBody.Store("ip=" + egressIPForeign + "\n")
+	probeOnceWithTimeout(t, fx.guard)
+	if fx.guard.currentState() != egressStateBlocked {
+		t.Fatalf("state=%s, want BLOCKED", fx.guard.currentState())
+	}
+	status := fx.guard.status()
+	if status["state"] != egressStateBlocked || status["observedIP"] != egressIPForeign {
+		t.Fatalf("status=%v, want BLOCKED at %s", status, egressIPForeign)
+	}
+}

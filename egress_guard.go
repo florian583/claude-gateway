@@ -154,23 +154,27 @@ func (g *egressGuard) check(provider string) error {
 		return nil
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.checkLocked()
+	err, toClose := g.checkLocked()
+	g.mu.Unlock()
+	closeIdleTransports(toClose)
+	return err
 }
 
 // checkLocked reports nil only while HEALTHY with fresh evidence. Expired
 // evidence is itself a transition away from HEALTHY and tears down in-flight
-// streams before the error is returned.
-func (g *egressGuard) checkLocked() error {
+// streams before the error is returned. The transports it returns must be
+// closed after g.mu is released.
+func (g *egressGuard) checkLocked() (error, []*http.Transport) {
 	if g.state == egressStateHealthy {
 		age := g.clock().Sub(g.verifiedAt)
 		if age >= 0 && age <= time.Duration(g.cfg.MaxEvidenceAgeSeconds)*time.Second {
-			return nil
+			return nil, nil
 		}
 		g.consecutiveSuccesses = 0
-		g.transitionLocked(egressStateVerifying, "stale_evidence")
+		toClose := g.transitionLocked(egressStateVerifying, "stale_evidence")
+		return &egressUnverifiedError{state: g.state, reason: g.reason, observedIP: g.observedIP, ageSeconds: g.evidenceAgeSeconds()}, toClose
 	}
-	return &egressUnverifiedError{state: g.state, reason: g.reason, observedIP: g.observedIP, ageSeconds: g.evidenceAgeSeconds()}
+	return &egressUnverifiedError{state: g.state, reason: g.reason, observedIP: g.observedIP, ageSeconds: g.evidenceAgeSeconds()}, nil
 }
 
 func (g *egressGuard) evidenceAgeSeconds() float64 {
@@ -185,18 +189,20 @@ func (g *egressGuard) evidenceAgeSeconds() float64 {
 }
 
 // transitionLocked records the new state and reason and, whenever HEALTHY is
-// left, kills every tracked request context, connection and idle pooled
-// transport connection. Callers hold g.mu.
-func (g *egressGuard) transitionLocked(state, reason string) {
+// left, kills every tracked request context and connection. Callers hold g.mu.
+// The transports it returns must have CloseIdleConnections called on them after
+// g.mu is released: CloseIdleConnections synchronously closes idle trackedConns,
+// and trackedConn.Close re-takes g.mu.
+func (g *egressGuard) transitionLocked(state, reason string) []*http.Transport {
 	if g.state == state && g.reason == reason {
-		return
+		return nil
 	}
 	previous := g.state
 	g.state = state
 	g.reason = reason
 	log.Printf("egress-guard transition state=%s reason=%s observedIP=%s previous=%s", state, reason, g.observedIP, previous)
 	if previous != egressStateHealthy || state == egressStateHealthy {
-		return
+		return nil
 	}
 	for _, cancel := range g.activeCancels {
 		cancel()
@@ -206,7 +212,21 @@ func (g *egressGuard) transitionLocked(state, reason string) {
 		_ = conn.Conn.Close()
 		delete(g.conns, conn)
 	}
+	return g.snapshotTransportsLocked()
+}
+
+func (g *egressGuard) snapshotTransportsLocked() []*http.Transport {
+	transports := make([]*http.Transport, 0, len(g.transports))
 	for transport := range g.transports {
+		transports = append(transports, transport)
+	}
+	return transports
+}
+
+// closeIdleTransports drops idle pooled connections outside g.mu; the
+// underlying trackedConn.Close re-takes the lock to unregister itself.
+func closeIdleTransports(transports []*http.Transport) {
+	for _, transport := range transports {
 		transport.CloseIdleConnections()
 	}
 }
@@ -266,23 +286,28 @@ func (g *egressGuard) dialContext(ctx context.Context, network, addr string) (ne
 		network = "tcp4"
 	}
 	g.mu.Lock()
-	if err := g.checkLocked(); err != nil {
-		g.mu.Unlock()
+	err, toClose := g.checkLocked()
+	g.mu.Unlock()
+	if err != nil {
+		closeIdleTransports(toClose)
 		return nil, err
 	}
-	g.mu.Unlock()
-	conn, err := g.dialer.DialContext(ctx, network, addr)
-	if err != nil {
-		return nil, err
+	conn, dialErr := g.dialer.DialContext(ctx, network, addr)
+	if dialErr != nil {
+		return nil, dialErr
 	}
 	tracked := &trackedConn{Conn: conn, guard: g}
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	if err := g.checkLocked(); err != nil {
+	err, toClose = g.checkLocked()
+	if err != nil {
+		g.mu.Unlock()
 		_ = conn.Close()
+		closeIdleTransports(toClose)
 		return nil, err
 	}
 	g.conns[tracked] = struct{}{}
+	g.mu.Unlock()
+	closeIdleTransports(toClose)
 	return tracked, nil
 }
 
@@ -320,20 +345,25 @@ func (g *egressGuard) evidenceAgeSecondsSnapshot() float64 {
 	return g.evidenceAgeSeconds()
 }
 
-// probeOnce runs one witness round and applies the verdict.
+// probeOnce runs one witness round and applies the verdict. Idle pooled
+// connections close only after g.mu is released.
 func (g *egressGuard) probeOnce(ctx context.Context) {
 	observed, reason := g.probeIPv4(ctx)
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	var toClose []*http.Transport
 	if observed == "" {
 		g.consecutiveSuccesses = 0
-		g.transitionLocked(egressStateBlocked, reason)
+		toClose = g.transitionLocked(egressStateBlocked, reason)
+		g.mu.Unlock()
+		closeIdleTransports(toClose)
 		return
 	}
 	if !g.allowed[observed] {
 		g.observedIP = observed
 		g.consecutiveSuccesses = 0
-		g.transitionLocked(egressStateBlocked, "unexpected_ip")
+		toClose = g.transitionLocked(egressStateBlocked, "unexpected_ip")
+		g.mu.Unlock()
+		closeIdleTransports(toClose)
 		return
 	}
 	if g.state == egressStateHealthy && g.observedIP != observed {
@@ -342,9 +372,9 @@ func (g *egressGuard) probeOnce(ctx context.Context) {
 		g.observedIP = observed
 		g.verifiedAt = g.clock()
 		log.Printf("egress-guard approved exit changed observedIP=%s", observed)
-		for transport := range g.transports {
-			transport.CloseIdleConnections()
-		}
+		toClose = g.snapshotTransportsLocked()
+		g.mu.Unlock()
+		closeIdleTransports(toClose)
 		return
 	}
 	g.observedIP = observed
@@ -352,11 +382,13 @@ func (g *egressGuard) probeOnce(ctx context.Context) {
 	g.consecutiveSuccesses++
 	if g.state != egressStateHealthy {
 		if g.consecutiveSuccesses >= g.cfg.RecoverySuccesses {
-			g.transitionLocked(egressStateHealthy, "")
+			toClose = g.transitionLocked(egressStateHealthy, "")
 		} else {
-			g.transitionLocked(egressStateVerifying, "recovering")
+			toClose = g.transitionLocked(egressStateVerifying, "recovering")
 		}
 	}
+	g.mu.Unlock()
+	closeIdleTransports(toClose)
 }
 
 // probeIPv4 queries probe URLs in order and returns the first valid IPv4
@@ -436,8 +468,9 @@ func (g *egressGuard) start() {
 	g.started = true
 	ctx, cancel := context.WithCancel(context.Background())
 	g.cancel = cancel
-	g.transitionLocked(egressStateVerifying, "unverified")
+	toClose := g.transitionLocked(egressStateVerifying, "unverified")
 	g.mu.Unlock()
+	closeIdleTransports(toClose)
 	g.wg.Add(1)
 	go g.monitor(ctx)
 }
