@@ -17,6 +17,13 @@ Its `/routes` response lists only rig models. The normal listener remains unchan
 The rig listener is loopback-only and disabled unless `rigListen` and `rigModels` are
 configured together. Administrative endpoints are not exposed on that listener.
 
+To pin the rig to one account pool, add a scoped listener with `"rig": true` instead of
+(or beside) `rigListen`, for example
+`{"listen":"127.0.0.1:48108","accountPool":"claude-automation","usage":"rig-well","denyPaidFallback":true,"rig":true}`.
+It serves the same rig surface (`rigModels` only), every Claude leg stays inside
+`accountPool`, `denyPaidFallback` blocks metered legs, and responses carry the listener's
+`usage` label. It requires `rigModels` and a literal loopback address.
+
 Send normal model IDs: `claude-haiku-4-5`, `claude-haiku-4-5-20251001`,
 `claude-haiku-5-5`, `claude-sonnet-5-5`, and `claude-opus-5-5`.
 The legacy `claude-opus-5` name is an explicit compatibility mapping to Opus 5.5;
