@@ -37,6 +37,11 @@ func newScopedRigFixture(t *testing.T, secondRateLimited bool) (*proxyServer, *s
 		tracker.mu.Lock()
 		tracker.calls[token]++
 		tracker.mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "/count_tokens") {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"input_tokens":424242}`)
+			return
+		}
 		if secondRateLimited && token == "second" {
 			w.WriteHeader(429)
 			io.WriteString(w, `{"error":{"type":"rate_limit_error","message":"quota exceeded"}}`)
@@ -75,12 +80,33 @@ func scopedRigRequest(s *proxyServer, sc scopedListenerDefinition, method, path,
 	r := httptest.NewRequest(method, path, strings.NewReader(payload))
 	r.RemoteAddr = "127.0.0.1:5555"
 	w := httptest.NewRecorder()
-	handler := s.scopedHandler(sc)
-	if sc.Rig {
-		handler = s.scopedRigHandler(sc)
-	}
-	handler.ServeHTTP(w, r)
+	s.scopedListenerHandler(sc).ServeHTTP(w, r)
 	return w
+}
+
+func TestScopedListenerHandlerSelectsRigSurface(t *testing.T) {
+	s, _, _ := newScopedRigFixture(t, false)
+	handler := s.scopedListenerHandler(scopedRigListener)
+	serve := func(method, path, payload string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(payload))
+		r.RemoteAddr = "127.0.0.1:5555"
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	if out := serve("POST", "/v1/messages", `{"model":"test","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`); out.Code == http.StatusOK {
+		t.Fatalf("non-rig alias served through scopedListenerHandler: %s", out.Body.String())
+	}
+	if out := serve("GET", "/status", ""); out.Code != http.StatusNotFound {
+		t.Fatalf("GET /status status=%d, want 404", out.Code)
+	}
+	out := serve("GET", "/routes", "")
+	var routes struct {
+		Usage string `json:"usage"`
+	}
+	if out.Code != http.StatusOK || json.Unmarshal(out.Body.Bytes(), &routes) != nil || routes.Usage != "rig-well" {
+		t.Fatalf("GET /routes status=%d body=%s", out.Code, out.Body.String())
+	}
 }
 
 func TestScopedRigListenerServesRigModelInsidePool(t *testing.T) {
@@ -115,8 +141,14 @@ func TestScopedRigListenerServesRigModelInsidePool(t *testing.T) {
 		if out.Code != http.StatusOK {
 			t.Fatalf("status=%d body=%s", out.Code, out.Body.String())
 		}
-		if tracker.count("first") != 0 {
-			t.Fatalf("count_tokens touched a foreign profile: %v", tracker.calls)
+		var counted struct {
+			InputTokens int `json:"input_tokens"`
+		}
+		if json.Unmarshal(out.Body.Bytes(), &counted) != nil || counted.InputTokens != 424242 {
+			t.Fatalf("count_tokens did not serve the upstream pool response: %s", out.Body.String())
+		}
+		if tracker.count("second") != 1 || tracker.count("first") != 0 {
+			t.Fatalf("count_tokens did not use exactly the scoped pool profile: %v", tracker.calls)
 		}
 	})
 
@@ -206,9 +238,8 @@ func TestScopedRigListenerDeniesPaidFallback(t *testing.T) {
 
 func TestScopedRigListenerConfigValidation(t *testing.T) {
 	base := func() fileConfig {
-		f := testConfig("http://127.0.0.1:1", "anthropic")
-		f.Profiles = map[string]profileDefinition{"a": {Command: []string{"claude"}, ConfigDir: filepath.Join(t.TempDir(), "a")}}
-		f.AccountPools = map[string]accountPoolDefinition{"automation": {Profiles: []string{"a"}}}
+		f := testClaudeConfig(t)
+		f.AccountPools["automation"] = accountPoolDefinition{Profiles: []string{"second"}}
 		f.Chains["rig-main"] = chainDefinition{Steps: []chainStep{{Model: "model"}}, RequestTimeoutMS: 5000, FirstContentTimeoutMS: 2000}
 		f.Aliases["rig-test"] = "rig-main"
 		return f
@@ -222,36 +253,64 @@ func TestScopedRigListenerConfigValidation(t *testing.T) {
 		edit func(*fileConfig)
 	}{
 		{"rig-without-rigModels", func(f *fileConfig) {
+			f.ScopedListeners = []scopedListenerDefinition{{Listen: "127.0.0.1:48108", AccountPool: "automation", Usage: "rig-well", Rig: true}}
+		}},
+		{"rig-without-usage", func(f *fileConfig) {
+			f.RigModels = map[string]string{"rig-test": "rig-test"}
 			f.ScopedListeners = []scopedListenerDefinition{{Listen: "127.0.0.1:48108", AccountPool: "automation", Rig: true}}
 		}},
 		{"rig-non-loopback", func(f *fileConfig) {
 			f.AllowNonLoopbackListen = true
 			f.RigModels = map[string]string{"rig-test": "rig-test"}
-			f.ScopedListeners = []scopedListenerDefinition{{Listen: "0.0.0.0:48108", AccountPool: "automation", Rig: true}}
+			f.ScopedListeners = []scopedListenerDefinition{{Listen: "0.0.0.0:48108", AccountPool: "automation", Usage: "rig-well", Rig: true}}
 		}},
 		{"rig-duplicate-address", func(f *fileConfig) {
 			f.RigModels = map[string]string{"rig-test": "rig-test"}
 			f.ScopedListeners = []scopedListenerDefinition{
-				{Listen: "127.0.0.1:48108", AccountPool: "automation", Rig: true},
-				{Listen: "127.0.0.1:48108", AccountPool: "automation", Rig: true},
+				{Listen: "127.0.0.1:48108", AccountPool: "automation", Usage: "rig-well", Rig: true},
+				{Listen: "127.0.0.1:48108", AccountPool: "automation", Usage: "rig-well", Rig: true},
 			}
 		}},
 		{"rig-collides-rigListen", func(f *fileConfig) {
 			f.RigListen = "127.0.0.1:48108"
 			f.RigModels = map[string]string{"rig-test": "rig-test"}
-			f.ScopedListeners = []scopedListenerDefinition{{Listen: "127.0.0.1:48108", AccountPool: "automation", Rig: true}}
+			f.ScopedListeners = []scopedListenerDefinition{{Listen: "127.0.0.1:48108", AccountPool: "automation", Usage: "rig-well", Rig: true}}
 		}},
 		{"rig-collides-main-listen", func(f *fileConfig) {
 			f.RigModels = map[string]string{"rig-test": "rig-test"}
-			f.ScopedListeners = []scopedListenerDefinition{{Listen: f.Listen, AccountPool: "automation", Rig: true}}
+			f.ScopedListeners = []scopedListenerDefinition{{Listen: f.Listen, AccountPool: "automation", Usage: "rig-well", Rig: true}}
 		}},
 		{"rig-unknown-pool", func(f *fileConfig) {
 			f.RigModels = map[string]string{"rig-test": "rig-test"}
-			f.ScopedListeners = []scopedListenerDefinition{{Listen: "127.0.0.1:48108", AccountPool: "missing", Rig: true}}
+			f.ScopedListeners = []scopedListenerDefinition{{Listen: "127.0.0.1:48108", AccountPool: "missing", Usage: "rig-well", Rig: true}}
 		}},
 		{"rig-invalid-usage", func(f *fileConfig) {
 			f.RigModels = map[string]string{"rig-test": "rig-test"}
 			f.ScopedListeners = []scopedListenerDefinition{{Listen: "127.0.0.1:48108", AccountPool: "automation", Usage: "bad label!", Rig: true}}
+		}},
+		{"rig-rejects-non-claude-primary", func(f *fileConfig) {
+			f.Providers["backup"] = providerDefinition{Protocol: "anthropic", BaseURL: "https://backup.example", Billing: "local", Auth: authDefinition{Type: "none"}}
+			backup := f.Models["model"]
+			backup.Provider = "backup"
+			backup.Upstream = "backup-model"
+			f.Models["backupmodel"] = backup
+			f.Chains["rig-main"] = chainDefinition{Steps: []chainStep{{Model: "backupmodel"}}, RequestTimeoutMS: 5000, FirstContentTimeoutMS: 2000}
+			f.RigModels = map[string]string{"rig-test": "rig-test"}
+			f.ScopedListeners = []scopedListenerDefinition{scopedRigListener}
+		}},
+		{"rig-rejects-non-claude-fallback", func(f *fileConfig) {
+			f.Providers["backup"] = providerDefinition{Protocol: "anthropic", BaseURL: "https://backup.example", Billing: "local", Auth: authDefinition{Type: "none"}}
+			opus := f.Models["model"]
+			opus.Upstream = "claude-opus-5-5"
+			f.Models["claude-opus-5-5"] = opus
+			sonnet := f.Models["model"]
+			sonnet.Provider = "backup"
+			sonnet.Upstream = "claude-sonnet-5-5"
+			f.Models["claude-sonnet-5-5"] = sonnet
+			f.Chains["rig-exact-claude-opus-5"] = chainDefinition{Steps: []chainStep{{Model: "claude-opus-5-5"}, {Model: "claude-sonnet-5-5"}}, RequestTimeoutMS: 5000, FirstContentTimeoutMS: 2000}
+			f.Aliases["rig-exact-claude-opus-5"] = "rig-exact-claude-opus-5"
+			f.RigModels = map[string]string{"claude-opus-5": "rig-exact-claude-opus-5"}
+			f.ScopedListeners = []scopedListenerDefinition{scopedRigListener}
 		}},
 		{"rigModels-with-only-a-plain-scoped-listener", func(f *fileConfig) {
 			f.RigModels = map[string]string{"rig-test": "rig-test"}
@@ -277,6 +336,37 @@ func TestScopedRigListenerConfigValidation(t *testing.T) {
 		}
 		if len(cfg.ScopedListeners) != 1 || !cfg.ScopedListeners[0].Rig || cfg.RigListen != "" {
 			t.Fatalf("scoped rig listener not carried into compiled config: %+v", cfg.ScopedListeners)
+		}
+	})
+	t.Run("rig-exact Claude-only chains validate", func(t *testing.T) {
+		f := base()
+		opus := f.Models["model"]
+		opus.Upstream = "claude-opus-5-5"
+		f.Models["claude-opus-5-5"] = opus
+		sonnet := f.Models["model"]
+		sonnet.Upstream = "claude-sonnet-5-5"
+		f.Models["claude-sonnet-5-5"] = sonnet
+		f.Chains["rig-exact-claude-opus-5"] = chainDefinition{Steps: []chainStep{{Model: "claude-opus-5-5"}, {Model: "claude-sonnet-5-5"}}, RequestTimeoutMS: 5000, FirstContentTimeoutMS: 2000}
+		f.Aliases["rig-exact-claude-opus-5"] = "rig-exact-claude-opus-5"
+		f.Chains["rig-exact-claude-sonnet-5-5"] = chainDefinition{Steps: []chainStep{{Model: "claude-sonnet-5-5"}}, RequestTimeoutMS: 5000, FirstContentTimeoutMS: 2000}
+		f.Aliases["rig-exact-claude-sonnet-5-5"] = "rig-exact-claude-sonnet-5-5"
+		f.RigModels = map[string]string{
+			"claude-opus-5":     "rig-exact-claude-opus-5",
+			"claude-sonnet-5-5": "rig-exact-claude-sonnet-5-5",
+		}
+		f.ScopedListeners = []scopedListenerDefinition{scopedRigListener}
+		cfg, err := decode(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		route := cfg.Models["rig-exact-claude-opus-5"]
+		if route.Upstream != "claude-opus-5-5" || len(route.Fallbacks) != 1 || route.Fallbacks[0].Upstream != "claude-sonnet-5-5" {
+			t.Fatalf("approved Opus-to-Sonnet rig route changed: %+v", route)
+		}
+		for _, leg := range append([]modelConfig{route}, route.Fallbacks...) {
+			if cfg.Providers[leg.Provider].Variant != "claude-subscription" {
+				t.Fatalf("rig-exact leg is not a Claude subscription leg: %+v", leg)
+			}
 		}
 	})
 	t.Run("plain rigListen beside a scoped rig listener", func(t *testing.T) {
