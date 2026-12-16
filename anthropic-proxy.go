@@ -1216,6 +1216,7 @@ type proxyServer struct {
 	remoteToken                string
 	remoteListenPorts          map[string]bool
 	egressGuard                *egressGuard
+	reloadStatusFn             func() map[string]any
 }
 
 func main() {
@@ -1241,12 +1242,21 @@ func serve(cfg config) error {
 	if err != nil {
 		return err
 	}
-	defer server.metrics.close()
-	defer server.closeClaudeAccountPins()
-	defer server.events.close()
-	defer server.usageHistory.close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	reloader, err := newReloadableProxy(ctx, cfg.SourcePath, server)
+	if err != nil {
+		return err
+	}
+	// Shutdown cleanup always runs against the current generation; retired
+	// generations are closed by retireRuntime after their requests drain.
+	defer func() { reloader.current.Load().server.metrics.close() }()
+	defer func() { reloader.current.Load().server.egressGuard.stop() }()
+	defer func() { _ = reloader.current.Load().server.closeClaudeAccountPins() }()
+	defer func() { reloader.current.Load().server.events.close() }()
+	defer func() { reloader.current.Load().server.usageHistory.close() }()
 
-	handler := server.remoteClientGuard(server.handler())
+	handler := reloader.MainHandler()
 
 	servers := []*http.Server{}
 	addresses := append(append([]string{cfg.Listen}, cfg.AlsoListen...), cfg.RemoteListen...)
@@ -1256,14 +1266,14 @@ func serve(cfg config) error {
 	for _, sc := range cfg.ScopedListeners {
 		servers = append(servers, &http.Server{
 			Addr:              sc.Listen,
-			Handler:           server.scopedListenerHandler(sc),
+			Handler:           reloader.ScopedHandler(sc.Listen),
 			ReadHeaderTimeout: 30 * time.Second,
 		})
 	}
 	for _, addr := range addresses {
 		listenerHandler := handler
 		if addr == cfg.RigListen {
-			listenerHandler = server.rigHandler()
+			listenerHandler = reloader.RigHandler()
 		}
 		servers = append(servers, &http.Server{
 			Addr:              addr,
@@ -1293,20 +1303,28 @@ func serve(cfg config) error {
 	for _, sc := range cfg.ScopedListeners {
 		log.Printf("anthropic proxy listening for scoped pool=%q usage=%q rig=%t on %s", sc.AccountPool, firstNonEmpty(sc.Usage, sc.AccountPool), sc.Rig, sc.Listen)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	server.egressGuard.start()
-	defer server.egressGuard.stop()
-	go server.monitorOllamaUsage(ctx)
-	go server.monitorClineUsage(ctx)
-	go server.monitorProfileCredentials(ctx)
-	go server.monitorConfiguredBrowserUsage(ctx)
-	go server.monitorClaudeUsage(ctx)
+	sighup := make(chan os.Signal, 1)
+	signal.Notify(sighup, syscall.SIGHUP)
+	defer signal.Stop(sighup)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sighup:
+				if _, err := reloader.Reload(); err != nil {
+					log.Printf("config SIGHUP reload refused: %v", err)
+				}
+			}
+		}
+	}()
+	go reloader.watchConfigFile(ctx)
 	errCh := make(chan error, len(servers)+1)
 	go func() {
 		<-ctx.Done()
-		server.draining.Store(true)
-		log.Printf("proxy draining activeRequests=%d", server.activeRequests.Load())
+		current := reloader.current.Load()
+		current.server.draining.Store(true)
+		log.Printf("proxy draining activeRequests=%d", current.server.activeRequests.Load())
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		var drained sync.WaitGroup
@@ -2012,6 +2030,18 @@ func resolveModelAliases(models map[string]modelConfig) error {
 const defaultResponseHeaderTimeout = 120 * time.Second
 
 func newProxyServer(cfg config) (*proxyServer, error) {
+	return newProxyServerWithShared(cfg, nil)
+}
+
+// sharedRuntimeLogs carries append-only stores that must outlive a single
+// config generation: hot reload adopts them instead of opening them twice.
+type sharedRuntimeLogs struct {
+	metrics      *metricsStore
+	events       *eventLog
+	usageHistory *usageHistoryLog
+}
+
+func newProxyServerWithShared(cfg config, shared *sharedRuntimeLogs) (*proxyServer, error) {
 	providers := make(map[string]*url.URL, len(cfg.Providers))
 	clients := make(map[string]*http.Client, len(cfg.Providers))
 	kimiOAuth := map[string]*kimiOAuthManager{}
@@ -2114,13 +2144,27 @@ func newProxyServer(cfg config) (*proxyServer, error) {
 			}
 		}
 	}
+	metrics := newMetricsStore(cfg.Metrics)
+	events := newEventLog(filepath.Join(refreshDir, "events.jsonl"))
+	usageHistory := newUsageHistoryLog(filepath.Join(refreshDir, "usage-history.jsonl"))
+	if shared != nil {
+		if shared.metrics != nil {
+			metrics = shared.metrics
+		}
+		if shared.events != nil {
+			events = shared.events
+		}
+		if shared.usageHistory != nil {
+			usageHistory = shared.usageHistory
+		}
+	}
 	server := &proxyServer{
 		cfg:                  cfg,
 		providers:            providers,
 		clients:              clients,
 		claudeProfileClients: claudeProfileClients,
 		transports:           sharedTransports,
-		metrics:              newMetricsStore(cfg.Metrics),
+		metrics:              metrics,
 		adaptive: adaptiveState{
 			performance:      map[string]routePerformance{},
 			sticky:           map[string]stickyRoute{},
@@ -2141,12 +2185,12 @@ func newProxyServer(cfg config) (*proxyServer, error) {
 		networkIncident:            sharedNetworkIncidentState{Signals: map[string]time.Time{}},
 		claudeRefreshInFlight:      map[string]bool{},
 		claudeRefreshStatus:        filepath.Join(refreshDir, "claude-oauth-refresh-status.json"),
-		events:                     newEventLog(filepath.Join(refreshDir, "events.jsonl")),
-		usageHistory:               newUsageHistoryLog(filepath.Join(refreshDir, "usage-history.jsonl")),
+		events:                     events,
+		usageHistory:               usageHistory,
 		kimiOAuth:                  kimiOAuth,
 		egressGuard:                egressGuard,
 	}
-	if server.metrics != nil {
+	if server.metrics != nil && server.metrics.rollup == nil {
 		server.metrics.rollup = newRollupStore(filepath.Join(refreshDir, "rollups"))
 	}
 	server.claudeRefreshRunner = func(ctx context.Context, profile claudeUsageProfile) error {
@@ -4478,10 +4522,14 @@ func (s *proxyServer) status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"pid": os.Getpid(), "sourceHash": buildSourceHash,
+	status := map[string]any{"pid": os.Getpid(), "sourceHash": buildSourceHash,
 		"configHash": s.cfg.SourceHash, "activeRequests": s.activeRequests.Load(), "draining": s.draining.Load(),
 		"upstreamConcurrency": s.passiveConcurrency.snapshot(), "metricsPersistenceDropped": s.metrics.persistenceDropped(), "paidBudgets": s.paidBudgetStatus(),
-		"egressGuard": s.egressGuard.status(), "expiringRefreshProfiles": s.expiringRefreshProfiles()})
+		"egressGuard": s.egressGuard.status(), "expiringRefreshProfiles": s.expiringRefreshProfiles()}
+	if s.reloadStatusFn != nil {
+		status["configReload"] = s.reloadStatusFn()
+	}
+	_ = json.NewEncoder(w).Encode(status)
 }
 
 // quota exposes only quota metadata on the loopback proxy; credentials remain
