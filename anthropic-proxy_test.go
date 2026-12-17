@@ -3596,6 +3596,32 @@ func TestProviderFailureReasonSeparatesThrottleFromQuota(t *testing.T) {
 	}
 }
 
+func TestProviderCooldownTreatsBalanceExhaustionAsLong(t *testing.T) {
+	for _, body := range [][]byte{
+		[]byte(`{"error":{"message":"Insufficient balance. Your Cline Credits balance is $-0.10"}}`),
+		[]byte(`{"error":{"message":"credit balance is too low"}}`),
+		[]byte(`{"error":{"message":"Payment Required"}}`),
+	} {
+		if got := providerCooldown(http.Header{}, body); got != balanceExhaustedCooldown {
+			t.Fatalf("body=%s cooldown=%s, want %s", body, got, balanceExhaustedCooldown)
+		}
+	}
+	for _, body := range [][]byte{
+		[]byte(`{"error":{"message":"insufficient quota remaining for this window"}}`),
+		[]byte(`{"error":{"message":"usage limit reached"}}`),
+	} {
+		if got := providerCooldown(http.Header{}, body); got != 5*time.Minute {
+			t.Fatalf("body=%s cooldown=%s, want 5m", body, got)
+		}
+	}
+	if got := providerCooldown(http.Header{"Retry-After": []string{"90"}}, []byte(`{"error":{"message":"insufficient balance"}}`)); got != 90*time.Second {
+		t.Fatalf("explicit cooldown = %s, want 90s", got)
+	}
+	if got := providerCooldownForReason("quota_or_rate_limit", nil, []byte(`{"error":{"message":"Insufficient balance. Your Cline Credits balance is $-0.10"}}`)); got != balanceExhaustedCooldown {
+		t.Fatalf("quota-classified balance cooldown = %s, want %s", got, balanceExhaustedCooldown)
+	}
+}
+
 func TestTemporaryRateLimitCooldownHonorsExplicitDelay(t *testing.T) {
 	if got := providerCooldownForReason(temporaryRateLimitReason, http.Header{"Retry-After": []string{"3600"}}, nil); got != time.Hour {
 		t.Fatalf("explicit temporary cooldown = %s, want 1h", got)

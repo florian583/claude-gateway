@@ -10566,15 +10566,36 @@ func providerCooldownForReason(reason string, headers http.Header, body []byte) 
 	return cooldown
 }
 
+// Balance exhaustion outlives rate-limit windows by orders of magnitude, so it
+// earns a longer cooldown: quota text stays at five minutes, but a provider
+// reporting empty credits or a negative balance is not retried until the
+// balance refills, however that happens.
+const balanceExhaustedCooldown = 30 * time.Minute
+
 func providerCooldown(headers http.Header, body []byte) time.Duration {
 	if duration, known := explicitProviderCooldown(headers, body); known {
 		return duration
 	}
 	text := strings.ToLower(string(body))
+	if subscriptionBalanceExhaustedBody(text) {
+		return balanceExhaustedCooldown
+	}
 	if strings.Contains(text, "usage limit") || strings.Contains(text, "rate limit") || strings.Contains(text, "rate_limit") || strings.Contains(text, "quota") || strings.Contains(text, "exhausted") || strings.Contains(text, "insufficient") {
 		return 5 * time.Minute
 	}
 	return time.Minute
+}
+
+func subscriptionBalanceExhaustedBody(text string) bool {
+	for _, needle := range []string{
+		"insufficient balance", "insufficient credits", "credits balance",
+		"credit balance", "balance exhausted", "payment required",
+	} {
+		if strings.Contains(text, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func resetTimestampFromBody(body string) (time.Time, bool) {
