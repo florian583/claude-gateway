@@ -287,3 +287,80 @@ func TestScopedListenerConfigValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestScopedListenerDefaultWorkload(t *testing.T) {
+	sc := scopedListenerDefinition{Listen: "127.0.0.1:48109", AccountPool: "automation", Usage: "rig-well", Workload: "rig-well"}
+	body := `{"model":"test","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`
+
+	t.Run("untagged request inherits the listener workload", func(t *testing.T) {
+		s, tracker, _ := newScopedFixture(t, false)
+		r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
+		r.RemoteAddr = "127.0.0.1:5555"
+		w := httptest.NewRecorder()
+		s.scopedHandler(sc).ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		// The header map is shared down the chain, so the post-serve value is
+		// exactly what attribution and guardrail readers observed.
+		if got := requestUsageAttribution(r).Workload; got != "rig-well" {
+			t.Fatalf("attribution workload=%q, want rig-well", got)
+		}
+		if isAutomatedBotRequest(r) {
+			t.Fatal("rig workload must not fall under bot guardrails")
+		}
+		_ = tracker
+	})
+
+	t.Run("explicit client workload always wins", func(t *testing.T) {
+		s, _, _ := newScopedFixture(t, false)
+		r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
+		r.RemoteAddr = "127.0.0.1:5555"
+		r.Header.Set("X-Gateway-Workload", "token-zero")
+		w := httptest.NewRecorder()
+		s.scopedHandler(sc).ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		if got := requestUsageAttribution(r).Workload; got != "token-zero" {
+			t.Fatalf("attribution workload=%q, want token-zero", got)
+		}
+	})
+
+	t.Run("listener without a workload default leaves traffic unclassified", func(t *testing.T) {
+		s, _, _ := newScopedFixture(t, false)
+		plain := scopedListenerDefinition{Listen: "127.0.0.1:48106", AccountPool: "automation", Usage: "automation"}
+		r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
+		r.RemoteAddr = "127.0.0.1:5555"
+		w := httptest.NewRecorder()
+		s.scopedHandler(plain).ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		if got := requestUsageAttribution(r).Workload; got != "unclassified" {
+			t.Fatalf("attribution workload=%q, want unclassified", got)
+		}
+	})
+}
+
+func TestScopedListenerWorkloadValidation(t *testing.T) {
+	f := testClaudeConfig(t)
+	f.ScopedListeners = []scopedListenerDefinition{
+		{Listen: "127.0.0.1:48109", AccountPool: "shared", Workload: "rig well"},
+	}
+	decode := func() error {
+		b, err := json.Marshal(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = decodeFileConfig(filepath.Join(t.TempDir(), "config.json"), b)
+		return err
+	}
+	if err := decode(); err == nil || !strings.Contains(err.Error(), "workload") {
+		t.Fatalf("space in workload label must fail validation, got %v", err)
+	}
+	f.ScopedListeners[0].Workload = "rig-well"
+	if err := decode(); err != nil {
+		t.Fatalf("valid workload label rejected: %v", err)
+	}
+}
