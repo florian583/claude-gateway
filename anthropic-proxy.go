@@ -8455,7 +8455,12 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 	}
 	var textOnlyBody []byte
 	var textOnlyPayload map[string]any
+	var unsupportedBody []byte
+	var unsupportedPayload map[string]any
 	advisorRequests := map[string]adaptedRequest{}
+	// Rig+Claude requests keep native content blocks in the shared payload;
+	// a fallback leg on another provider still receives the text form.
+	deferUnsupportedNormalize := s.rigClaudeSubscriptionRequest(r, selected) && len(s.cfg.Normalize.UnsupportedContentTypes) > 0
 	advisorRejected := false
 	var overflow *upstreamResponse
 	overflowTokens := 0
@@ -8812,6 +8817,12 @@ func (s *proxyServer) doWithFallbacks(ctx context.Context, r *http.Request, body
 			}
 			candidateBody, candidatePayload = textOnlyBody, textOnlyPayload
 			log.Printf("image fallback request=%s provider=%s upstream=%q images replaced with text notes", trace.ID, providerName, candidate.Upstream)
+		}
+		if deferUnsupportedNormalize && s.cfg.Providers[providerName].Variant != "claude-subscription" {
+			if unsupportedPayload == nil {
+				unsupportedBody, unsupportedPayload = s.unsupportedNormalizeAttempt(fallbackBody, fallbackPayload)
+			}
+			candidateBody, candidatePayload = unsupportedBody, unsupportedPayload
 		}
 		var attemptBody []byte
 		var err error
@@ -9860,7 +9871,8 @@ func (s *proxyServer) normalizeRequest(r *http.Request) ([]byte, map[string]any,
 		}
 	}
 	mutated := normalizeHistoricalToolIDs(payload)
-	if rig, _ := r.Context().Value(rigEndpointContextKey{}).(bool); rig && s.cfg.Providers[selected.Provider].Variant == "claude-subscription" {
+	rigClaudeSubscription := s.rigClaudeSubscriptionRequest(r, selected)
+	if rigClaudeSubscription {
 		adapted, adaptErr := adaptRigClaudeRequest(payload, r.Header)
 		if adaptErr != nil {
 			return nil, nil, selected, fmt.Errorf("%w: %v", errUnknownModel, adaptErr)
@@ -9872,7 +9884,14 @@ func (s *proxyServer) normalizeRequest(r *http.Request) ([]byte, map[string]any,
 	}
 	if len(s.cfg.Normalize.UnsupportedContentTypes) > 0 {
 		if messages, ok := payload["messages"].([]any); ok {
-			payload["messages"] = s.normalizeMessages(messages)
+			var exempt map[string]bool
+			if rigClaudeSubscription {
+				// A Claude-subscription upstream reads these blocks natively;
+				// non-Claude fallback legs still get the text form, applied
+				// per-candidate in the attempt loop.
+				exempt = rigClaudeKeptContentTypes
+			}
+			payload["messages"] = s.normalizeMessages(messages, exempt)
 			mutated = true
 		}
 	}
@@ -9894,6 +9913,27 @@ func (s *proxyServer) normalizeRequest(r *http.Request) ([]byte, map[string]any,
 // marshals once. Only providers that reshape the payload (openai-chat
 // translation, system folding, request overrides) parse a fresh copy, because
 // those mutations must not leak into a later candidate's body.
+// unsupportedNormalizeAttempt applies the configured content-type conversion
+// on a fresh copy for one fallback leg. Rig+Claude requests keep the native
+// blocks in the shared payload, so each non-Claude candidate normalizes only
+// its own body and the exemption never leaks into a later attempt.
+func (s *proxyServer) unsupportedNormalizeAttempt(body []byte, payload map[string]any) ([]byte, map[string]any) {
+	fresh := map[string]any{}
+	if err := json.Unmarshal(body, &fresh); err != nil {
+		return body, payload
+	}
+	messages, ok := fresh["messages"].([]any)
+	if !ok {
+		return body, payload
+	}
+	fresh["messages"] = s.normalizeMessages(messages, nil)
+	out, err := json.Marshal(fresh)
+	if err != nil {
+		return body, payload
+	}
+	return out, fresh
+}
+
 func (s *proxyServer) buildAttemptBody(body []byte, payload map[string]any, candidate modelConfig, providerName, requestPath string, profiles ...claudeUsageProfile) ([]byte, error) {
 	if payload == nil {
 		return body, nil // empty or non-JSON request: forward as-is
@@ -10002,7 +10042,20 @@ func (s *proxyServer) buildAttemptBody(body []byte, payload map[string]any, cand
 	return json.Marshal(fresh)
 }
 
-func (s *proxyServer) normalizeMessages(messages []any) []any {
+// rigClaudeSubscriptionRequest reports the one scope allowed to keep
+// Claude-native content blocks untouched: a rig-endpoint request whose
+// selected leg is a claude-subscription provider.
+func (s *proxyServer) rigClaudeSubscriptionRequest(r *http.Request, selected modelConfig) bool {
+	rig, _ := r.Context().Value(rigEndpointContextKey{}).(bool)
+	return rig && s.cfg.Providers[selected.Provider].Variant == "claude-subscription"
+}
+
+// rigClaudeKeptContentTypes lists the block types a claude-subscription
+// upstream consumes natively; rig requests to it must not see the text
+// placeholders other providers need.
+var rigClaudeKeptContentTypes = map[string]bool{"tool_reference": true}
+
+func (s *proxyServer) normalizeMessages(messages []any, exempt map[string]bool) []any {
 	for i, item := range messages {
 		message, ok := item.(map[string]any)
 		if !ok {
@@ -10012,13 +10065,13 @@ func (s *proxyServer) normalizeMessages(messages []any) []any {
 		if !ok {
 			continue
 		}
-		message["content"] = s.normalizeContentBlocks(content)
+		message["content"] = s.normalizeContentBlocks(content, exempt)
 		messages[i] = message
 	}
 	return messages
 }
 
-func (s *proxyServer) normalizeContentBlocks(blocks []any) []any {
+func (s *proxyServer) normalizeContentBlocks(blocks []any, exempt map[string]bool) []any {
 	filtered := make([]any, 0, len(blocks))
 	for _, item := range blocks {
 		block, ok := item.(map[string]any)
@@ -10032,7 +10085,7 @@ func (s *proxyServer) normalizeContentBlocks(blocks []any) []any {
 				continue
 			}
 		}
-		if replacement, replace := s.cfg.Normalize.UnsupportedContentTypes[blockType]; replace {
+		if replacement, replace := s.cfg.Normalize.UnsupportedContentTypes[blockType]; replace && !exempt[blockType] {
 			if replacement == "text" {
 				raw, _ := json.Marshal(block)
 				filtered = append(filtered, map[string]any{
@@ -10043,7 +10096,7 @@ func (s *proxyServer) normalizeContentBlocks(blocks []any) []any {
 			}
 		}
 		if nested, ok := block["content"].([]any); ok {
-			block["content"] = s.normalizeContentBlocks(nested)
+			block["content"] = s.normalizeContentBlocks(nested, exempt)
 		}
 		filtered = append(filtered, block)
 	}
