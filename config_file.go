@@ -54,6 +54,10 @@ type scopedListenerDefinition struct {
 	Listen      string `json:"listen"`
 	AccountPool string `json:"accountPool"`
 	Usage       string `json:"usage,omitempty"`
+	// Workload is the attribution workload applied to requests that arrive
+	// without an explicit X-Gateway-Workload header. Observation only; an
+	// explicit client header always wins.
+	Workload string `json:"workload,omitempty"`
 	// DenyPaidFallback suppresses every metered-billing leg on this listener,
 	// regardless of the request's paid-fallback allowances.
 	DenyPaidFallback bool `json:"denyPaidFallback,omitempty"`
@@ -460,6 +464,9 @@ func decodeFileConfig(path string, body []byte) (config, error) {
 		}
 		if sc.Usage != "" && !validID(sc.Usage) {
 			return config{}, fmt.Errorf("scopedListeners %s has invalid usage label %q", sc.Listen, sc.Usage)
+		}
+		if sc.Workload != "" && (!validID(sc.Workload) || len(sc.Workload) > 96) {
+			return config{}, fmt.Errorf("scopedListeners %s has invalid workload label %q", sc.Listen, sc.Workload)
 		}
 	}
 	if f.StateDir == "" {

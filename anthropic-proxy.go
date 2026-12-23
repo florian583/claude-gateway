@@ -1416,6 +1416,9 @@ func (s *proxyServer) scopedHandler(sc scopedListenerDefinition) http.Handler {
 	usage := firstNonEmpty(sc.Usage, sc.AccountPool)
 	return s.remoteClientGuard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Proxy-Usage", usage)
+		if sc.Workload != "" && strings.TrimSpace(r.Header.Get("X-Gateway-Workload")) == "" {
+			r.Header.Set("X-Gateway-Workload", sc.Workload)
+		}
 		ctx := context.WithValue(r.Context(), listenerAccountPoolContextKey{}, sc.AccountPool)
 		if sc.DenyPaidFallback {
 			ctx = context.WithValue(ctx, listenerDenyPaidFallbackContextKey{}, true)
