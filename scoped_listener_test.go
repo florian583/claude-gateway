@@ -82,7 +82,7 @@ func scopedRequest(s *proxyServer, sc scopedListenerDefinition, path, payload, r
 		r.Header.Set(k, v)
 	}
 	w := httptest.NewRecorder()
-	s.scopedHandler(sc).ServeHTTP(w, r)
+	s.scopedListenerHandler(sc).ServeHTTP(w, r)
 	return w
 }
 
@@ -297,7 +297,7 @@ func TestScopedListenerDefaultWorkload(t *testing.T) {
 		r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
 		r.RemoteAddr = "127.0.0.1:5555"
 		w := httptest.NewRecorder()
-		s.scopedHandler(sc).ServeHTTP(w, r)
+		s.scopedListenerHandler(sc).ServeHTTP(w, r)
 		if w.Code != http.StatusOK {
 			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 		}
@@ -318,7 +318,7 @@ func TestScopedListenerDefaultWorkload(t *testing.T) {
 		r.RemoteAddr = "127.0.0.1:5555"
 		r.Header.Set("X-Gateway-Workload", "token-zero")
 		w := httptest.NewRecorder()
-		s.scopedHandler(sc).ServeHTTP(w, r)
+		s.scopedListenerHandler(sc).ServeHTTP(w, r)
 		if w.Code != http.StatusOK {
 			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 		}
@@ -333,12 +333,26 @@ func TestScopedListenerDefaultWorkload(t *testing.T) {
 		r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
 		r.RemoteAddr = "127.0.0.1:5555"
 		w := httptest.NewRecorder()
-		s.scopedHandler(plain).ServeHTTP(w, r)
+		s.scopedListenerHandler(plain).ServeHTTP(w, r)
 		if w.Code != http.StatusOK {
 			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 		}
 		if got := requestUsageAttribution(r).Workload; got != "unclassified" {
 			t.Fatalf("attribution workload=%q, want unclassified", got)
+		}
+	})
+
+	t.Run("rig-path listener also inherits the workload default", func(t *testing.T) {
+		s, _, _ := newScopedFixture(t, false)
+		rig := scopedListenerDefinition{Listen: "127.0.0.1:48109", AccountPool: "automation", Usage: "rig-well", Workload: "rig-well", Rig: true}
+		r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
+		r.RemoteAddr = "127.0.0.1:5555"
+		w := httptest.NewRecorder()
+		s.scopedListenerHandler(rig).ServeHTTP(w, r)
+		// The fixture configures no RigModels, so the rig handler 404s — the
+		// injection happens at the shared dispatch before that branch.
+		if got := requestUsageAttribution(r).Workload; got != "rig-well" {
+			t.Fatalf("rig-path attribution workload=%q, want rig-well", got)
 		}
 	})
 }
