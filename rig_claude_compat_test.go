@@ -229,3 +229,138 @@ func TestRigSessionAndCachePrefixStable(t *testing.T) {
 		}
 	}
 }
+
+func TestRigClaudeKeepsToolReferenceBlocks(t *testing.T) {
+	raw := `{"model":"test","max_tokens":120,"system":[{"type":"text","text":"sys"}],"messages":[{"role":"user","content":"hi"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"tool_reference","tool_name":"discovered"},{"type":"text","text":"ok"}]}]},{"role":"assistant","content":[{"type":"text","text":""},{"type":"text","text":"answer"}]}],"tools":[{"name":"answer","defer_loading":true,"input_schema":{"type":"object"}}],"metadata":{"user_id":"s"}}`
+	build := func(variant string, rig bool) (map[string]any, map[string]any) {
+		cfg := compileFixture(t, testConfig("http://127.0.0.1:1", "anthropic"))
+		provider := cfg.Providers["endpoint"]
+		provider.Variant = variant
+		cfg.Providers["endpoint"] = provider
+		cfg.Normalize.UnsupportedContentTypes = map[string]string{"tool_reference": "text"}
+		if rig {
+			cfg.RigModels = map[string]string{"test": "test"}
+		}
+		req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(raw))
+		if rig {
+			req = req.WithContext(context.WithValue(req.Context(), rigEndpointContextKey{}, true))
+		}
+		wire, payload, _, err := (&proxyServer{cfg: cfg}).normalizeRequest(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(wire, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		return payload, decoded
+	}
+
+	t.Run("rig+claude keeps tool_reference and defer_loading", func(t *testing.T) {
+		payload, wire := build("claude-subscription", true)
+		result := payload["messages"].([]any)[1].(map[string]any)["content"].([]any)[0].(map[string]any)
+		inner := result["content"].([]any)[0].(map[string]any)
+		if inner["type"] != "tool_reference" || inner["tool_name"] != "discovered" {
+			t.Fatalf("tool_reference normalized away: %v", inner)
+		}
+		tool := payload["tools"].([]any)[0].(map[string]any)
+		if tool["defer_loading"] != true {
+			t.Fatal("defer_loading stripped")
+		}
+		if wire["system"] == nil {
+			t.Fatal("rig envelope missing")
+		}
+	})
+
+	t.Run("rig+claude still removes empty text blocks", func(t *testing.T) {
+		payload, _ := build("claude-subscription", true)
+		blocks := payload["messages"].([]any)[2].(map[string]any)["content"].([]any)
+		if len(blocks) != 1 || blocks[0].(map[string]any)["text"] != "answer" {
+			t.Fatalf("empty text block kept: %v", blocks)
+		}
+	})
+
+	t.Run("other endpoints still get the text version", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, variant string
+			rig           bool
+		}{
+			{"same listener non-Claude provider", "", true},
+			{"non-rig Claude variant", "claude-subscription", false},
+		} {
+			payload, _ := build(tc.variant, tc.rig)
+			result := payload["messages"].([]any)[1].(map[string]any)["content"].([]any)[0].(map[string]any)
+			inner := result["content"].([]any)[0].(map[string]any)
+			text, _ := inner["text"].(string)
+			if inner["type"] != "text" || !strings.HasPrefix(text, "[tool_reference omitted:") {
+				t.Fatalf("%s: tool_reference not converted: %v", tc.name, inner)
+			}
+		}
+	})
+
+	t.Run("non-Claude fallback leg gets the text version per attempt", func(t *testing.T) {
+		_, wire := build("claude-subscription", true)
+		s := &proxyServer{cfg: compileFixture(t, func() fileConfig {
+			f := testConfig("http://127.0.0.1:1", "anthropic")
+			f.Normalize.UnsupportedContentTypes = map[string]string{"tool_reference": "text"}
+			return f
+		}())}
+		payload := map[string]any{}
+		b, _ := json.Marshal(wire)
+		json.Unmarshal(b, &payload)
+		outBody, outPayload := s.unsupportedNormalizeAttempt(b, payload)
+		result := outPayload["messages"].([]any)[1].(map[string]any)["content"].([]any)[0].(map[string]any)
+		inner := result["content"].([]any)[0].(map[string]any)
+		text, _ := inner["text"].(string)
+		if inner["type"] != "text" || !strings.HasPrefix(text, "[tool_reference omitted:") {
+			t.Fatalf("fallback body kept native block: %v", inner)
+		}
+		// The shared payload must stay pristine for a later Claude attempt.
+		shared := payload["messages"].([]any)[1].(map[string]any)["content"].([]any)[0].(map[string]any)
+		if shared["content"].([]any)[0].(map[string]any)["type"] != "tool_reference" {
+			t.Fatal("per-candidate normalization leaked into the shared payload")
+		}
+		_ = outBody
+	})
+}
+
+func TestRigThinkingDisplayUpdates(t *testing.T) {
+	cases := []struct {
+		name     string
+		display  any
+		want     string
+		wantBeta bool
+	}{
+		{"updates kept", "updates", "updates", true},
+		{"summarized becomes omitted", "summarized", "omitted", false},
+		{"omitted stays", "omitted", "omitted", false},
+		{"missing becomes omitted", nil, "omitted", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			thinking := map[string]any{"type": "enabled", "budget_tokens": 1024}
+			if tc.display != nil {
+				thinking["display"] = tc.display
+			}
+			payload := map[string]any{
+				"model":    "test",
+				"system":   "sys",
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+				"thinking": thinking,
+			}
+			headers := http.Header{}
+			if _, err := adaptRigClaudeRequest(payload, headers); err != nil {
+				t.Fatal(err)
+			}
+			got := payload["thinking"].(map[string]any)["display"]
+			if got != tc.want {
+				t.Fatalf("display=%v want %v", got, tc.want)
+			}
+			beta := headers.Get("anthropic-beta")
+			hasBeta := strings.Contains(beta, "thinking-display-updates-2026-08-18")
+			if hasBeta != tc.wantBeta {
+				t.Fatalf("beta header present=%v want %v (beta=%q)", hasBeta, tc.wantBeta, beta)
+			}
+		})
+	}
+}

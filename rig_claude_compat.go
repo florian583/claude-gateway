@@ -156,7 +156,13 @@ func adaptRigClaudeRequest(payload map[string]any, headers http.Header) (bool, e
 	delete(payload, "top_p")
 	if thinking, ok := payload["thinking"].(map[string]any); ok && thinking["type"] != "disabled" {
 		delete(payload, "top_k")
-		thinking["display"] = "omitted"
+		if thinking["display"] == "updates" {
+			// Progress notes need the matching beta; ensure it only in this
+			// case so plain thinking requests keep the wire contract.
+			ensureCommaSeparatedHeaderValue(headers, "anthropic-beta", "thinking-display-updates-2026-08-18")
+		} else {
+			thinking["display"] = "omitted"
+		}
 	}
 	metadata, _ := payload["metadata"].(map[string]any)
 	if metadata == nil {
